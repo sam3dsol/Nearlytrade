@@ -331,6 +331,11 @@ const PLATFORM_TAX_BPS: u16 = PROTOCOL_BPS + HOLDERS_POT_BPS + REFERRAL_POT_BPS;
 const TAX_EXTRA_BYTES: u128 = 600;
 
 
+
+
+const PQ_EXTRA_BYTES: u128 = 5_600;
+
+
 const MAX_TEXT_BYTES: usize = 32 * 4 + 12 + 500 * 4;
 
 
@@ -512,6 +517,10 @@ pub struct LaunchArgs {
 
 
     pub pool_fee: Option<u32>,
+
+
+
+    pub pq: Option<bool>,
 }
 
 
@@ -714,6 +723,17 @@ struct TokenRules {
     max_wallet_bps: u16,
     until_ms: String,
     exempt: Vec<AccountId>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pq: Option<Vec<AccountId>>,
+
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pool: Option<String>,
+
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bouncer: Option<AccountId>,
 }
 
 #[derive(Serialize)]
@@ -885,6 +905,15 @@ impl Factory {
             require!(q.native || fee_mode == FM_CREATOR || t.creator_bps == 0, "tax: a creator tax share on a pair token needs fee mode creator");
         }
 
+        let pq = args.pq == Some(true);
+        if pq {
+            require!(pq_code_hash().is_some(), "post-quantum coins are not enabled yet");
+
+
+            require!(tax.is_none() || pq_tax_code_hash().is_some(), "post-quantum coins with a tax are not enabled yet");
+            require!(signer_is_pq(), "post-quantum coin: launch it from a wallet with a post-quantum key");
+        }
+
 
 
 
@@ -927,7 +956,7 @@ impl Factory {
         let links_len = [&links.website, &links.twitter, &links.telegram].into_iter().flatten().map(|l| l.len()).sum::<usize>();
         let fronted = self.pool_fronted();
         let icon_stored = args.icon.as_ref().map(|i| json_len(i)).unwrap_or(0);
-        let cost = self.internal_cost(icon_stored, json_len(&name) + symbol.len(), name.len() + symbol.len() + description.len() + links_len, dev_buy, tax.is_some(), fronted, needs_dust(fee));
+        let cost = self.internal_cost(icon_stored, json_len(&name) + symbol.len(), name.len() + symbol.len() + description.len() + links_len, dev_buy, tax.is_some(), pq, fronted, needs_dust(fee));
         require!(deposit >= cost.total.0, "attached deposit below quote_launch(...).total");
 
         if needs_dust(fee) {
@@ -1027,6 +1056,10 @@ impl Factory {
                 id, t.buy_bps, t.sell_bps, t.creator_bps, t.burn_bps, t.holders_bps, PLATFORM_TAX_BPS
             ));
         }
+        if pq {
+            env::storage_write(&pq_key(id), &[1]);
+            emit("pq_coin", &format!(r#"{{"id":{}}}"#, id));
+        }
         if let Some(to) = &fee_to {
             set_fee_to(id, to);
             emit("fee_to", &format!(r#"{{"id":{},"creator":"{}","to":"{}"}}"#, id, creator, to));
@@ -1085,7 +1118,7 @@ impl Factory {
         }
         let icon_len = icon_len_of(launch_id.0, &l);
         let icon_stored = l.icon.as_ref().map(|i| json_len(i)).unwrap_or(icon_len);
-        let storage = self.token_storage_of(icon_stored, json_len(&l.name) + l.symbol.len(), tax_opts(launch_id.0).is_some());
+        let storage = self.token_storage_of(icon_stored, json_len(&l.name) + l.symbol.len(), tax_opts(launch_id.0).is_some(), is_pq(launch_id.0));
         self.internal_run_step(launch_id.0, l, storage, false)
     }
 
@@ -1193,7 +1226,7 @@ impl Factory {
                 let storage = if id < exact_from() {
                     legacy_token_storage(icon_len, l.name.len() + l.symbol.len() + l.description.len(), tax_opts(id).is_some())
                 } else {
-                    self.token_storage_of(icon_stored, json_len(&l.name) + l.symbol.len(), tax_opts(id).is_some())
+                    self.token_storage_of(icon_stored, json_len(&l.name) + l.symbol.len(), tax_opts(id).is_some(), is_pq(id))
                 };
                 emit("token_storage_refunded", &format!(r#"{{"id":{},"creator":"{}","amount":"{}"}}"#, id, l.creator, storage));
                 self.internal_refund_creator(id, &l.creator, storage).detach();
@@ -2462,6 +2495,31 @@ impl Factory {
         }
     }
 
+
+
+    pub fn set_pq_token_code_hash(&mut self, token_code_hash: Option<String>) {
+        self.assert_owner();
+        match token_code_hash {
+            Some(h) => { env::storage_write(PQ_CODE_KEY, &parse_hex32(&h)); }
+            None => { env::storage_remove(PQ_CODE_KEY); }
+        }
+    }
+
+
+    pub fn set_pq_tax_token_code_hash(&mut self, token_code_hash: Option<String>) {
+        self.assert_owner();
+        match token_code_hash {
+            Some(h) => { env::storage_write(PQ_TAX_CODE_KEY, &parse_hex32(&h)); }
+            None => { env::storage_remove(PQ_TAX_CODE_KEY); }
+        }
+    }
+
+
+    pub fn get_pq(&self, launch_id: Option<U64>) -> (bool, bool, bool) {
+        let enabled = pq_code_hash().is_some();
+        (enabled, launch_id.is_some_and(|i| is_pq(i.0)), enabled && pq_tax_code_hash().is_some())
+    }
+
     pub fn get_fee_opts(&self, launch_id: U64) -> FeeOpts {
         let (mode, share) = fee_opts(launch_id.0, UNRECORDED_SHARE_BPS);
         FeeOpts {
@@ -2931,11 +2989,14 @@ impl Factory {
 
 
 
-    pub fn quote_launch(&self, icon_bytes: u32, dev_buy: Option<U128>, tax: Option<bool>, text_bytes: Option<u32>, pool_fee: Option<u32>) -> LaunchCost {
+
+
+
+    pub fn quote_launch(&self, icon_bytes: u32, dev_buy: Option<U128>, tax: Option<bool>, text_bytes: Option<u32>, pool_fee: Option<u32>, pq: Option<bool>) -> LaunchCost {
         let fee = pool_fee.unwrap_or(self.config.pool_fee);
         require!(LAUNCH_FEES.contains(&fee), "pool_fee: 10000 (1%), 2000 (0.2%), 400 (0.04%) or 100 (0.01%)");
         let record_text = text_bytes.map(|t| (t as usize).min(MAX_TEXT_BYTES + MAX_LINKS_BYTES)).unwrap_or(MAX_TEXT_BYTES + MAX_LINKS_BYTES);
-        self.internal_cost(icon_bytes as usize, MAX_TOKEN_TEXT_BYTES, record_text, dev_buy.map(|d| d.0).unwrap_or(0), tax.unwrap_or(false), self.pool_fronted(), needs_dust(fee))
+        self.internal_cost(icon_bytes as usize, MAX_TOKEN_TEXT_BYTES, record_text, dev_buy.map(|d| d.0).unwrap_or(0), tax.unwrap_or(false), pq.unwrap_or(false), self.pool_fronted(), needs_dust(fee))
     }
 
     pub fn get_config(&self) -> Config {
@@ -4341,9 +4402,9 @@ impl Factory {
 
 
 
-    fn internal_cost(&self, icon_len: usize, token_text: usize, record_text: usize, dev_buy: u128, tax: bool, fronted: bool, dust: bool) -> LaunchCost {
+    fn internal_cost(&self, icon_len: usize, token_text: usize, record_text: usize, dev_buy: u128, tax: bool, pq: bool, fronted: bool, dust: bool) -> LaunchCost {
         let floor_order = if dust { DUST_ORDER + DUST_SLOT } else { 0 };
-        let token_storage = self.token_storage_of(icon_len, token_text, tax);
+        let token_storage = self.token_storage_of(icon_len, token_text, tax, pq);
         let record_storage = (RECORD_BASE_BYTES + record_text as u128) * STORAGE_PRICE_PER_BYTE;
         let pool_create = if fronted { DCL_POOL_CHARGE } else { DCL_POOL_CREATE }.as_yoctonear();
         let dcl_storage = self.dcl_storage(self.next_id);
@@ -4361,8 +4422,10 @@ impl Factory {
     }
 
 
-    fn token_storage_of(&self, icon_len: usize, token_text: usize, tax: bool) -> u128 {
-        let bytes = TOKEN_BASE_STORAGE_BYTES + icon_len as u128 + token_text as u128 + if tax { TAX_EXTRA_BYTES } else { 0 };
+
+
+    fn token_storage_of(&self, icon_len: usize, token_text: usize, tax: bool, pq: bool) -> u128 {
+        let bytes = TOKEN_BASE_STORAGE_BYTES + icon_len as u128 + token_text as u128 + if tax { TAX_EXTRA_BYTES } else { 0 } + if pq { PQ_EXTRA_BYTES } else { 0 };
         bytes * STORAGE_PRICE_PER_BYTE + FT_STORAGE_REG.as_yoctonear()
     }
 
@@ -4609,10 +4672,18 @@ impl Factory {
         let ext = Self::ext(me.clone()).with_static_gas(cb_gas);
         match step {
             Step::CreateToken => {
-                let rules = (self.config.max_wallet_bps > 0).then(|| TokenRules {
+
+
+                let pq = is_pq(id);
+                let window = self.config.max_wallet_bps > 0;
+                let rules = (window || pq).then(|| TokenRules {
                     max_wallet_bps: self.config.max_wallet_bps,
                     until_ms: (env::block_timestamp_ms() + self.config.max_wallet_ms).to_string(),
-                    exempt: [vec![me.clone(), self.dcl_for(id), self.locker_for(id)], tax_seller().into_iter().collect()].concat(),
+                    exempt: if window { [vec![me.clone(), self.dcl_for(id), self.locker_for(id)], tax_seller().into_iter().collect()].concat() } else { vec![] },
+                    pq: pq.then(|| vec![me.clone(), self.locker_for(id)]),
+
+                    pool: pq.then(|| l.pool_id.clone()),
+                    bouncer: if pq { tax_seller() } else { None },
                 });
                 let init = TokenInit {
                     owner_id: self.locker_for(id),
@@ -4628,7 +4699,14 @@ impl Factory {
                         exempt: [vec![self.locker_for(id)], tax_seller().into_iter().collect()].concat(),
                     }),
                 };
-                let code = if init.tax.is_some() { tax_code_hash().expect("tax code") } else { self.token_code_hash };
+
+
+                let code = match (init.tax.is_some(), pq) {
+                    (true, true) => pq_tax_code_hash().expect("pq tax code"),
+                    (true, false) => tax_code_hash().expect("tax code"),
+                    (false, true) => pq_code_hash().expect("pq code"),
+                    (false, false) => self.token_code_hash,
+                };
 
 
 
@@ -5159,7 +5237,7 @@ mod tests {
             None,
         );
         let requested = 60 * 10u128.pow(24);
-        let deposit = f.quote_launch(0, Some(U128(requested)), None, None, None).total.0;
+        let deposit = f.quote_launch(0, Some(U128(requested)), None, None, None, None).total.0;
         near_sdk::testing_env!(VMContextBuilder::new()
             .current_account_id("nearlytrade.near".parse().unwrap())
             .predecessor_account_id(creator.clone())
@@ -5167,7 +5245,7 @@ mod tests {
             .account_balance(NearToken::from_near(200))
             .prepaid_gas(Gas::from_tgas(300))
             .build());
-        let args = LaunchArgs { pool_fee: None,
+        let args = LaunchArgs { pool_fee: None, pq: None,
             name: "Doomslug".into(), symbol: "DOOM".into(), icon: None, description: None, links: None,
             dev_buy: Some(U128(requested)), init_point: None, quote: None, fee_mode: None, creator_share_bps: None, tax: None, fee_to: None, creator_paid_in: None, holders_paid_in: None,
         };
@@ -5176,7 +5254,7 @@ mod tests {
         let l = f.launches.get(&0).cloned().unwrap();
         let held = l.dev_buy_held.0;
         assert!(l.dev_buy_exact && held < requested, "60 NEAR is over the 4% cap");
-        let cost = f.internal_cost(0, 12, 12, held, false, f.pool_fronted(), false).total.0;
+        let cost = f.internal_cost(0, 12, 12, held, false, false, f.pool_fronted(), false).total.0;
         let refunds: Vec<u128> = get_created_receipts().iter()
             .filter(|r| r.receiver_id == creator)
             .flat_map(|r| r.actions.iter())
@@ -5215,13 +5293,13 @@ mod fee_to_tests {
             .build());
     }
     fn args(sym: &str, fee_to: Option<&str>) -> LaunchArgs {
-        LaunchArgs { pool_fee: None,
+        LaunchArgs { pool_fee: None, pq: None,
             name: sym.into(), symbol: sym.into(), icon: None, description: None, links: None, dev_buy: None, init_point: None,
             quote: None, fee_mode: None, creator_share_bps: None, tax: None, fee_to: fee_to.map(|a| a.parse().unwrap()), creator_paid_in: None, holders_paid_in: None,
         }
     }
     fn launch(f: &mut Factory, who: &str, sym: &str, fee_to: Option<&str>) -> u64 {
-        let deposit = f.quote_launch(0, None, None, None, None).total.0;
+        let deposit = f.quote_launch(0, None, None, None, None, None).total.0;
         as_caller(f, who, deposit);
         std::mem::forget(f.launch(args(sym, fee_to)));
         f.next_id - 1
@@ -5430,6 +5508,19 @@ fn set_mode_bucket(id: u64, v: u128) {
 
 
 const TAX_CODE_KEY: &[u8] = b"tch";
+
+
+const PQ_CODE_KEY: &[u8] = b"pqh";
+fn pq_code_hash() -> Option<CryptoHash> { env::storage_read(PQ_CODE_KEY).map(|b| b.try_into().expect("pq code hash")) }
+
+
+
+const PQ_TAX_CODE_KEY: &[u8] = b"pqt";
+fn pq_tax_code_hash() -> Option<CryptoHash> { env::storage_read(PQ_TAX_CODE_KEY).map(|b| b.try_into().expect("pq tax code hash")) }
+fn pq_key(id: u64) -> Vec<u8> { [b"pqc:".as_slice(), &id.to_le_bytes()].concat() }
+fn is_pq(id: u64) -> bool { env::storage_has_key(&pq_key(id)) }
+
+fn signer_is_pq() -> bool { matches!(env::signer_account_pk().curve_type(), near_sdk::CurveType::MLDSA65) }
 
 const LOCKERS_KEY: &[u8] = b"lks";
 fn lockers() -> Vec<(u64, AccountId)> {
@@ -5647,6 +5738,22 @@ mod v6_tests {
         );
     }
 
+    pub(super) fn ctx_pq(who: &str, deposit: u128) {
+        near_sdk::testing_env!(
+            VMContextBuilder::new()
+                .current_account_id(ME.parse().unwrap())
+                .predecessor_account_id(who.parse().unwrap())
+                .signer_account_pk(near_sdk::PublicKey::from_parts(near_sdk::CurveType::MLDSA65, vec![7u8; 1952]).unwrap())
+                .attached_deposit(NearToken::from_yoctonear(deposit))
+                .account_balance(NearToken::from_near(500))
+                .block_timestamp(1_700_000_000_000 * 1_000_000)
+                .prepaid_gas(Gas::from_tgas(300))
+                .build(),
+            near_sdk::test_vm_config(),
+            mainnet_fees()
+        );
+    }
+
 
 
 
@@ -5673,14 +5780,14 @@ mod v6_tests {
         fees
     }
     pub(super) fn args(sym: &str) -> LaunchArgs {
-        LaunchArgs { pool_fee: None,
+        LaunchArgs { pool_fee: None, pq: None,
             name: sym.into(), symbol: sym.into(), icon: None, description: None, links: None, dev_buy: None, init_point: None,
             quote: None, fee_mode: None, creator_share_bps: None, tax: None, fee_to: None, creator_paid_in: None, holders_paid_in: None,
         }
     }
     pub(super) fn launch_with(f: &mut Factory, who: &str, a: LaunchArgs) -> u64 {
         let icon_len = a.icon.as_ref().map(|s| s.len()).unwrap_or(0) as u32;
-        let deposit = f.quote_launch(icon_len, a.dev_buy, Some(a.tax.is_some()), None, None).total.0;
+        let deposit = f.quote_launch(icon_len, a.dev_buy, Some(a.tax.is_some()), None, None, None).total.0;
         ctx(who, deposit);
         std::mem::forget(f.launch(a));
         f.next_id - 1
@@ -6027,8 +6134,8 @@ mod v6_tests {
         c.current_account_id(acct(ME)).predecessor_account_id(acct("alice.near")).account_balance(NearToken::from_millinear(500));
         near_sdk::testing_env!(c.build());
         assert!(!f.pool_fronted());
-        assert_eq!(f.quote_launch(0, None, None, None, None).pool_create.0, DCL_POOL_CREATE.as_yoctonear());
-        let q = f.quote_launch(0, None, None, None, None).total.0;
+        assert_eq!(f.quote_launch(0, None, None, None, None, None).pool_create.0, DCL_POOL_CREATE.as_yoctonear());
+        let q = f.quote_launch(0, None, None, None, None, None).total.0;
         c.attached_deposit(NearToken::from_yoctonear(q)).account_balance(NearToken::from_yoctonear(q + NearToken::from_millinear(500).as_yoctonear()));
         near_sdk::testing_env!(c.build());
         std::mem::forget(f.launch(args("LOWF")));
@@ -6186,7 +6293,7 @@ mod v6_tests {
     }
     fn launch_scheduled(f: &mut Factory, who: &str, a: LaunchArgs) -> u64 {
         let icon_len = a.icon.as_ref().map(|s| s.len()).unwrap_or(0) as u32;
-        let deposit = f.quote_launch(icon_len, a.dev_buy, Some(a.tax.is_some()), None, None).total.0;
+        let deposit = f.quote_launch(icon_len, a.dev_buy, Some(a.tax.is_some()), None, None, None).total.0;
         ctx(who, deposit);
         drop(f.launch(a));
         f.next_id - 1
@@ -6238,7 +6345,7 @@ mod v6_tests {
         let id2 = launch_scheduled(&mut f, "alice.near", args("ONEPOT"));
         assert_eq!(f.get_launch_recipients(U64(id2)).unwrap(), vec![(acct("p1.near"), 3750), (acct("p2.near"), 3750), (acct("holders.near"), 2500)]);
 
-        ctx("bob.near", f.quote_launch(0, None, None, None, None).total.0);
+        ctx("bob.near", f.quote_launch(0, None, None, None, None, None).total.0);
         assert_eq!(panics(|| drop(f.launch(LaunchArgs { pool_fee: None, creator_share_bps: Some(8000), ..args("PICK") }))), "creator_share_bps: the launchpad's current share, or leave it out");
 
         owner();
@@ -6262,7 +6369,7 @@ mod v6_tests {
     fn a_max_size_icon_launch_fits_the_log_cap() {
         let mut f = factory();
         let icon = icon_of(f.config.max_icon_bytes as usize);
-        let id = launch_scheduled(&mut f, "alice.near", LaunchArgs { pool_fee: None,
+        let id = launch_scheduled(&mut f, "alice.near", LaunchArgs { pool_fee: None, pq: None,
             icon: Some(icon.clone()), fee_mode: Some("burn".into()), creator_share_bps: Some(6000), fee_to: Some("x".repeat(64).parse().unwrap()),
             name: "\u{1F600}".repeat(32), ..args("BIGICON")
         });
@@ -6277,7 +6384,7 @@ mod v6_tests {
         let mut f = factory();
         let id = launch_scheduled(&mut f, "alice.near", args("REG"));
         let token = l(&f, id).token.to_string();
-        let storage = f.token_storage_of(0, "REG".len() * 2, false);
+        let storage = f.token_storage_of(0, "REG".len() * 2, false, false);
         let to_token: u128 = transfers().into_iter().filter(|t| t.0 == token).map(|t| t.1).sum();
         let reg: Vec<u128> = calls().into_iter().filter(|c| c.0 == token && c.1 == "storage_deposit").map(|c| c.3).collect();
         assert_eq!(reg, vec![FT_STORAGE_REG.as_yoctonear()], "one registration");
@@ -7035,9 +7142,9 @@ mod v6_tests {
         assert!(sent_to("usdc.near", "c.near", 90));
         assert_eq!((f.get_fee_selling(U64(h)).holders_pending.0, mode_bucket(h)), (0, 0));
 
-        ctx("alice.near", f.quote_launch(0, None, Some(false), None, None).total.0);
+        ctx("alice.near", f.quote_launch(0, None, Some(false), None, None, None).total.0);
         assert_eq!(panics(|| drop(f.launch(LaunchArgs { pool_fee: None, fee_to: Some(acct("seller.near")), ..args("AFS") }))), "fee_to: not the tax seller (it would be paid into the wallet that sells the fees)");
-        ctx("seller.near", f.quote_launch(0, None, Some(false), None, None).total.0);
+        ctx("seller.near", f.quote_launch(0, None, Some(false), None, None, None).total.0);
         assert_eq!(panics(|| drop(f.launch(args("AFT")))), "fee_to: not the tax seller (it would be paid into the wallet that sells the fees)", "nor can the seller launch and be paid");
 
         let n = launch_paid(&mut f, "AFN", None, None, None, None);
@@ -7128,9 +7235,9 @@ mod v6_tests {
         ctx(tu.as_str(), 0);
         assert!(matches!(f.ft_on_transfer(acct("seller.near"), U128(1), format!(r#"{{"fee_return":{},"share":"holders"}}"#, u)), PromiseOrValue::Value(U128(1))));
 
-        ctx("alice.near", f.quote_launch(0, None, Some(false), None, None).total.0);
+        ctx("alice.near", f.quote_launch(0, None, Some(false), None, None, None).total.0);
         assert_eq!(panics(|| drop(f.launch(LaunchArgs { pool_fee: None, creator_paid_in: Some("tokens".into()), ..args("BADC") }))), "creator_paid_in: near or pair");
-        ctx("alice.near", f.quote_launch(0, None, Some(false), None, None).total.0);
+        ctx("alice.near", f.quote_launch(0, None, Some(false), None, None, None).total.0);
         assert_eq!(panics(|| drop(f.launch(LaunchArgs { pool_fee: None, holders_paid_in: Some("usd".into()), ..args("BADH") }))), "holders_paid_in: near or pair");
 
         keeper();
@@ -8345,7 +8452,7 @@ mod v6_tests {
         drop(f.resume(U64(id)));
         assert!(static_gas_of(b"on_pool_created").unwrap() >= GAS_POOL_STEP_CB);
 
-        let deposit = f.quote_launch(0, None, None, None, None).total.0;
+        let deposit = f.quote_launch(0, None, None, None, None, None).total.0;
         ctx_full("alice.near", deposit, T0, 80);
         assert!(panics(|| std::mem::forget(f.launch(args("LOW2")))).contains("attach more gas"));
     }
@@ -8486,7 +8593,7 @@ mod v6_tests {
 
     fn replay_dev_buy_launch(f: &mut Factory, tgas: u64, near: u128) -> u64 {
         let a = LaunchArgs { pool_fee: None, dev_buy: Some(U128(near)), ..args("INL") };
-        let deposit = f.quote_launch(0, a.dev_buy, None, None, None).total.0;
+        let deposit = f.quote_launch(0, a.dev_buy, None, None, None, None).total.0;
         ctx_tx("alice.near", "alice.near", deposit, tgas);
         drop(f.launch(a));
         let id = f.next_id - 1;
@@ -8589,7 +8696,7 @@ mod v6_tests {
         let near = 3 * 10u128.pow(24);
 
         let a = LaunchArgs { pool_fee: None, dev_buy: Some(U128(near)), ..args("L300") };
-        let deposit = f.quote_launch(0, a.dev_buy, None, None, None).total.0;
+        let deposit = f.quote_launch(0, a.dev_buy, None, None, None, None).total.0;
         ctx_tx("alice.near", "alice.near", deposit, 300);
         drop(f.launch(a));
         let id = f.next_id - 1;
@@ -8624,7 +8731,7 @@ mod v6_tests {
         assert!(calls().iter().all(|c| c.1 != "ft_transfer_call"));
 
         let a = LaunchArgs { pool_fee: None, dev_buy: Some(U128(near)), ..args("L250") };
-        let deposit = f.quote_launch(0, a.dev_buy, None, None, None).total.0;
+        let deposit = f.quote_launch(0, a.dev_buy, None, None, None, None).total.0;
         ctx_tx("alice.near", "alice.near", deposit, 250);
         drop(f.launch(a));
         let id2 = f.next_id - 1;
@@ -8787,7 +8894,7 @@ mod v6_tests {
         let near = 10u128.pow(24);
 
         let a = LaunchArgs { pool_fee: None, dev_buy: Some(U128(near)), ..args("BOT") };
-        let deposit = f.quote_launch(0, a.dev_buy, None, None, None).total.0;
+        let deposit = f.quote_launch(0, a.dev_buy, None, None, None, None).total.0;
         ctx_tx("bot.near", "user.near", deposit, 300);
         drop(f.launch(a));
         let id = f.next_id - 1;
@@ -8823,7 +8930,7 @@ mod v6_tests {
         owner();
         f.set_locker_add_buy(acct("lock.near"), flag);
         let a = LaunchArgs { pool_fee: None, dev_buy: Some(U128(near)), ..args("AB") };
-        let deposit = f.quote_launch(0, a.dev_buy, None, None, None).total.0;
+        let deposit = f.quote_launch(0, a.dev_buy, None, None, None, None).total.0;
         ctx_tx("alice.near", "alice.near", deposit, 300);
         drop(f.launch(a));
         let id = f.next_id - 1;
@@ -8989,7 +9096,7 @@ mod v6_tests {
         owner();
         f.set_locker_add_buy(acct("lock.near"), true);
         let a = LaunchArgs { pool_fee: None, dev_buy: near.map(U128), ..args(sym) };
-        let deposit = f.quote_launch(0, a.dev_buy, None, None, None).total.0;
+        let deposit = f.quote_launch(0, a.dev_buy, None, None, None, None).total.0;
         ctx_tx("alice.near", "alice.near", deposit, 270);
         drop(f.launch(a));
         let id = f.next_id - 1;
@@ -9733,7 +9840,7 @@ mod v6_tests {
         owner(); f.set_locker_add_gas(acct("lock.near"), T_LOCK3_ADD);
         owner(); f.set_locker_add_buy(acct("lock.near"), true);
         let a = LaunchArgs { pool_fee: None, dev_buy: Some(U128(near)), ..args("PA") };
-        let deposit = f.quote_launch(0, a.dev_buy, None, None, None).total.0;
+        let deposit = f.quote_launch(0, a.dev_buy, None, None, None, None).total.0;
         ctx_tx("alice.near", "alice.near", deposit, 300);
         drop(f.launch(a));
         let id = f.next_id - 1;
@@ -9771,7 +9878,7 @@ mod v6_tests {
     fn fix7_a_failed_token_create_refunds_the_creators_storage_once() {
         let mut f = factory();
         let id = launch(&mut f, "alice.near", "FAIL");
-        let storage = f.token_storage_of(0, 8, false);
+        let storage = f.token_storage_of(0, 8, false, false);
         let pool = l(&f, id).pool_id;
         ctx(ME, 0);
         drop(f.on_created(id, Some(true), Err(PromiseError::Failed), Ok(pool.clone())));
@@ -9788,10 +9895,10 @@ mod v6_tests {
     #[test]
     fn fix9_quote_launch_covers_the_longest_text() {
         let mut f = factory();
-        let deposit = f.quote_launch(0, None, None, None, None).total.0;
+        let deposit = f.quote_launch(0, None, None, None, None, None).total.0;
         ctx("alice.near", deposit);
         let a = LaunchArgs { pool_fee: None, name: "\u{1F600}".repeat(32), description: Some("\u{1F600}".repeat(500)), ..args("LONGLONG10") };
-        let cost = f.internal_cost(0, a.name.len() + "LONGLONG10".len(), a.name.len() + "LONGLONG10".len() + 2000, 0, false, f.pool_fronted(), false).total.0;
+        let cost = f.internal_cost(0, a.name.len() + "LONGLONG10".len(), a.name.len() + "LONGLONG10".len() + 2000, 0, false, false, f.pool_fronted(), false).total.0;
         drop(f.launch(a));
         assert_eq!(transfers().into_iter().filter(|t| t.0 == "alice.near").map(|t| t.1).sum::<u128>(), deposit - cost, "the surplus comes back in the same call");
     }
@@ -9817,7 +9924,7 @@ mod v6_tests {
         let link = format!("https://{}", "l".repeat(192));
         let name = "\u{1F600}".repeat(32);
         let text = (name.len() + "LONGLONG10".len() + 2000 + 3 * link.len()) as u128;
-        let a = LaunchArgs { pool_fee: None,
+        let a = LaunchArgs { pool_fee: None, pq: None,
             name, description: Some("\u{1F600}".repeat(500)),
             links: Some(Links { website: Some(link.clone()), twitter: Some(link.clone()), telegram: Some(link) }),
             fee_to: Some("b".repeat(64).parse().unwrap()),
@@ -9825,7 +9932,7 @@ mod v6_tests {
             ..args("LONGLONG10")
         };
 
-        ctx(&creator, f.quote_launch(0, None, Some(true), None, None).total.0);
+        ctx(&creator, f.quote_launch(0, None, Some(true), None, None, None).total.0);
         let before = flushed_usage(&mut f);
         std::mem::forget(f.launch(a));
         let id = f.next_id - 1;
@@ -9834,7 +9941,7 @@ mod v6_tests {
         println!("RECORD worst case: {used} B written, text {text} B, fixed {} B, charged fixed {}", used as i128 - text as i128, RECORD_BASE_BYTES);
         assert!(used <= RECORD_BASE_BYTES + text, "record charge {} B < written {used} B", RECORD_BASE_BYTES + text);
 
-        ctx("bob.near", f.quote_launch(0, None, Some(false), None, None).total.0);
+        ctx("bob.near", f.quote_launch(0, None, Some(false), None, None, None).total.0);
         let before = flushed_usage(&mut f);
         std::mem::forget(f.launch(args("PLAIN")));
         let id = f.next_id - 1;
@@ -9847,7 +9954,7 @@ mod v6_tests {
     #[test]
     fn exact_pricing_charges_what_is_stored_and_fronts_the_pool() {
         let f = factory();
-        let q = f.quote_launch(0, None, Some(false), None, None);
+        let q = f.quote_launch(0, None, Some(false), None, None, None);
 
         assert_eq!(q.token_storage.0, (TOKEN_BASE_STORAGE_BYTES + MAX_TOKEN_TEXT_BYTES as u128) * STORAGE_PRICE_PER_BYTE + FT_STORAGE_REG.as_yoctonear());
         assert_eq!(q.record_storage.0, (RECORD_BASE_BYTES + (MAX_TEXT_BYTES + MAX_LINKS_BYTES) as u128) * STORAGE_PRICE_PER_BYTE);
@@ -10130,7 +10237,7 @@ mod rv_exact {
         let name = "\u{1F600}".repeat(32);
         let icon = format!("data:image/png;base64,{}", "A".repeat(100));
         let text = (name.len() + 12 + 2000 + 3 * link.len()) as u128;
-        let a = LaunchArgs { pool_fee: None,
+        let a = LaunchArgs { pool_fee: None, pq: None,
             name, description: Some("\u{1F600}".repeat(500)),
             links: Some(Links { website: Some(link.clone()), twitter: Some(link.clone()), telegram: Some(link) }),
             fee_to: Some("b".repeat(64).parse().unwrap()),
@@ -10141,7 +10248,7 @@ mod rv_exact {
             holders_paid_in: Some("near".into()),
             ..args("LONGLONGLONG")
         };
-        let deposit = f.quote_launch(icon.len() as u32, None, Some(true), None, None).total.0;
+        let deposit = f.quote_launch(icon.len() as u32, None, Some(true), None, None, None).total.0;
         near_sdk::testing_env!(VMContextBuilder::new()
             .current_account_id(acct("nearlytrade.near")).predecessor_account_id(acct(&creator))
             .attached_deposit(NearToken::from_yoctonear(deposit)).account_balance(NearToken::from_near(500))
@@ -10182,7 +10289,7 @@ mod rv_exact {
             let icon = format!("data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">{}</svg>",
                 "<rect x=\"1\" y=\"2\" width=\"3\" height=\"4\" fill=\"#0a0\"/>".repeat(reps));
             let a = LaunchArgs { pool_fee: None, icon: Some(icon.clone()), ..args("SVG") };
-            let deposit = f.quote_launch(json_len(&icon) as u32, None, None, None, None).total.0;
+            let deposit = f.quote_launch(json_len(&icon) as u32, None, None, None, None, None).total.0;
             ctx(&creator, deposit);
             drop(f.launch(a));
             let id = f.next_id - 1;
@@ -10218,7 +10325,7 @@ mod rv_exact {
             .block_timestamp(1_700_000_000_000 * 1_000_000);
         near_sdk::testing_env!(c.build(), near_sdk::test_vm_config(), mainnet_fees());
         assert!(!f.pool_fronted(), "nothing free: a quote charges the full attach");
-        let q = f.quote_launch(0, Some(U128(near)), None, None, None);
+        let q = f.quote_launch(0, Some(U128(near)), None, None, None, None);
         assert_eq!(q.pool_create.0, DCL_POOL_CREATE.as_yoctonear());
 
         let deposit = q.total.0;
@@ -10250,7 +10357,7 @@ mod rv_exact {
         let creator = "griefer.near";
         let icon = format!("data:image/svg+xml;utf8,{}", "\"".repeat(16_000));
         let a = LaunchArgs { pool_fee: None, icon: Some(icon.clone()), ..args("GRIEF") };
-        let deposit = f.quote_launch(json_len(&icon) as u32, None, None, Some(10), None).total.0;
+        let deposit = f.quote_launch(json_len(&icon) as u32, None, None, Some(10), None, None).total.0;
         let mk = |pred: &str, dep: u128, u: u64| near_sdk::testing_env!(VMContextBuilder::new()
             .current_account_id(acct("nearlytrade.near")).predecessor_account_id(acct(pred))
             .attached_deposit(NearToken::from_yoctonear(dep)).account_balance(NearToken::from_near(500)).storage_usage(u)
@@ -10268,7 +10375,7 @@ mod rv_exact {
         let cost = deposit - back1 - back2;
         println!("RV GRIEF: launch Failed={}, record keeps icon {} B; factory storage +{used} B (= {:.4} N locked), record_storage charged {:.4} N; creator net cost {:.4} N (+gas)",
             l(&f, id).step == Step::Failed, l(&f, id).icon.as_ref().map(|i| i.len()).unwrap_or(0), used as f64 / 1e5,
-            f.internal_cost(json_len(&icon), 10, 10, 0, false, true, false).record_storage.0 as f64 / 1e24, cost as f64 / 1e24);
+            f.internal_cost(json_len(&icon), 10, 10, 0, false, false, true, false).record_storage.0 as f64 / 1e24, cost as f64 / 1e24);
         assert!(l(&f, id).icon.is_none(), "a Failed launch keeps a {} B icon nobody paid for", icon.len());
     }
 
@@ -10296,7 +10403,7 @@ mod fee01_tests {
 
     fn launch_scheduled(f: &mut Factory, who: &str, a: LaunchArgs) -> u64 {
         let icon_len = a.icon.as_ref().map(|s| s.len()).unwrap_or(0) as u32;
-        let deposit = f.quote_launch(icon_len, a.dev_buy, Some(a.tax.is_some()), None, None).total.0;
+        let deposit = f.quote_launch(icon_len, a.dev_buy, Some(a.tax.is_some()), None, None, None).total.0;
         ctx(who, deposit);
         drop(f.launch(a));
         f.next_id - 1
@@ -10439,10 +10546,10 @@ mod fee01b_tests {
     #[test]
     fn the_quote_carries_the_dust_order_only_where_it_is_placed() {
         let f = factory();
-        let base = f.quote_launch(0, None, None, None, None);
+        let base = f.quote_launch(0, None, None, None, None, None);
         assert_eq!(base.floor_order.0, 0);
         for (fee, dust) in [(10_000u32, false), (2_000, false), (400, true), (100, true)] {
-            let q = f.quote_launch(0, None, None, None, Some(fee));
+            let q = f.quote_launch(0, None, None, None, Some(fee), None);
             let extra = if dust { DUST_ORDER + DUST_SLOT } else { 0 };
             assert_eq!((q.floor_order.0, q.total.0), (extra, base.total.0 + extra), "fee {}", fee);
         }
@@ -10608,5 +10715,879 @@ mod fee01b_tests {
         ctx("nearlytrade.near", 0);
         assert!(f.migrate());
         assert!(!calls().iter().any(|c| c.1 == "storage_deposit" && c.3 == DCL_SELF_STORAGE), "Rhea is not paid twice");
+    }
+}
+
+
+
+
+#[cfg(test)]
+mod pq01_tests {
+    use super::*;
+    use super::v6_tests::{args, calls, ctx, ctx_pq, factory, l, park, transfers};
+    use near_sdk::test_utils::get_logs;
+
+    const PQ_HASH: &str = "abababababababababababababababababababababababababababababababab";
+    fn enabled() -> Factory {
+        let mut f = factory();
+        ctx("owner.near", 0);
+        f.set_pq_token_code_hash(Some(PQ_HASH.into()));
+        f
+    }
+    fn quote(f: &Factory, pq: bool) -> u128 { f.quote_launch(0, None, None, None, None, Some(pq)).total.0 }
+    fn pq_args(sym: &str) -> LaunchArgs { LaunchArgs { pq: Some(true), ..args(sym) } }
+
+
+    const TAX_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const PQ_TAX_HASH: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const PLAIN_HASH: &str = "7591d117dde58bba80a7df25ff6bd1112428f85cf20018d774f00b48af0fa11b";
+
+    fn tax_enabled() -> Factory {
+        let mut f = enabled();
+        ctx("owner.near", 0);
+        f.set_tax_token_code_hash(Some(TAX_HASH.into()));
+        f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()));
+        f
+    }
+    fn a_tax() -> TaxArgs { TaxArgs { buy_bps: 300, sell_bps: 200, creator_bps: 5000, burn_bps: 2000, holders_bps: 3000 } }
+
+    fn kind_args(sym: &str, tax: bool, pq: bool) -> LaunchArgs { LaunchArgs { tax: tax.then(a_tax), pq: pq.then_some(true), ..args(sym) } }
+    fn pq_tax_args(sym: &str) -> LaunchArgs { kind_args(sym, true, true) }
+    fn quote2(f: &Factory, tax: bool, pq: bool) -> u128 { f.quote_launch(0, None, Some(tax), None, None, Some(pq)).total.0 }
+
+    fn init_of(token: &str) -> String {
+        calls().into_iter().find(|c| c.0 == token && c.1 == "new").expect("token init").2
+    }
+
+
+    fn code_of(token: &str) -> String {
+        near_sdk::test_utils::get_created_receipts().into_iter().filter(|r| r.receiver_id.as_str() == token)
+            .flat_map(|r| r.actions)
+            .find_map(|a| match a {
+                near_sdk::mock::MockAction::UseGlobalContract { contract_id, .. } => Some(format!("{:?}", contract_id)),
+                _ => None,
+            })
+            .expect("the token's code")
+    }
+    fn code(hex: &str) -> String {
+        let h: Base58CryptoHash = parse_hex32(hex).into();
+        format!("CodeHash({})", String::from(&h))
+    }
+    fn panics(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+        let e = std::panic::catch_unwind(f).expect_err("should panic");
+        e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_pq_launch_marks_the_launch_and_hands_the_token_its_rules() {
+        let mut f = enabled();
+        ctx_pq("alice.near", quote(&f, true));
+        drop(f.launch(pq_args("QCAT")));
+        let id = f.next_id - 1;
+        assert!(is_pq(id));
+        assert_eq!(f.get_pq(Some(U64(id))), (true, true, false));
+        assert!(get_logs().iter().any(|l| l.contains("pq_coin")), "{:?}", get_logs());
+        let c = calls();
+        let new = c.iter().find(|c| c.1 == "new").expect("token init");
+        let locker = f.locker_for(id);
+        assert!(new.2.contains(&format!(r#""pq":["nearlytrade.near","{}"]"#, locker)), "{}", new.2);
+        assert!(new.2.contains(r#""max_wallet_bps":0"#) && new.2.contains(r#""exempt":[]"#), "the window stays off: {}", new.2);
+
+        let pool = f.launches.get(&id).unwrap().pool_id.clone();
+        assert_eq!(pool, "qcat.nearlytrade.near|wrap.near|10000");
+        let init: near_sdk::serde_json::Value = near_sdk::serde_json::from_str(&new.2).unwrap();
+        assert_eq!(init["rules"]["pool"], near_sdk::serde_json::json!(pool), "{}", new.2);
+        assert!(new.2.contains(&format!(r#""pq":["nearlytrade.near","{}"],"pool":"{}"}}"#, locker, pool)), "{}", new.2);
+
+        ctx_pq("alice.near", quote(&f, true));
+        drop(f.launch(pq_args("ZED")));
+        let c = calls();
+        let new = c.iter().find(|c| c.1 == "new").expect("token init");
+        assert_eq!(f.launches.get(&(id + 1)).unwrap().pool_id, "wrap.near|zed.nearlytrade.near|10000");
+        assert!(new.2.contains(r#""pool":"wrap.near|zed.nearlytrade.near|10000"}"#), "{}", new.2);
+    }
+
+    #[test]
+    fn a_plain_launch_carries_no_pq_rule() {
+        let mut f = enabled();
+        ctx_pq("alice.near", quote(&f, false));
+        drop(f.launch(args("DOG")));
+        let id = f.next_id - 1;
+        assert!(!is_pq(id));
+        assert_eq!(f.get_pq(Some(U64(id))), (true, false, false));
+        let c = calls();
+        let new = c.iter().find(|c| c.1 == "new").expect("token init");
+        assert!(!new.2.contains("\"pq\""), "{}", new.2);
+        assert!(new.2.contains(r#""rules":null"#), "{}", new.2);
+        assert!(!new.2.contains("\"pool\""), "{}", new.2);
+
+        f.config.max_wallet_bps = 400;
+        ctx_pq("alice.near", quote(&f, false));
+        drop(f.launch(args("CAT")));
+        let c = calls();
+        let new = c.iter().find(|c| c.1 == "new").expect("token init");
+        assert!(new.2.contains(r#""rules":{"max_wallet_bps":400"#), "{}", new.2);
+        assert!(!new.2.contains("\"pool\"") && !new.2.contains("\"pq\""), "{}", new.2);
+    }
+
+    #[test]
+    fn refused_until_the_token_code_is_set() {
+        let mut f = factory();
+        assert_eq!(f.get_pq(None), (false, false, false));
+        ctx_pq("alice.near", quote(&f, true));
+        let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(pq_args("QCAT")))));
+        assert!(m.contains("post-quantum coins are not enabled yet"), "{m}");
+    }
+
+    #[test]
+    fn refused_from_a_wallet_without_a_post_quantum_key() {
+        let mut f = enabled();
+        ctx("alice.near", quote(&f, true));
+        let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(pq_args("QCAT")))));
+        assert!(m.contains("launch it from a wallet with a post-quantum key"), "{m}");
+        assert_eq!(f.next_id, 0, "nothing was created");
+    }
+
+
+
+    #[test]
+    fn a_pq_launch_with_a_tax_is_refused_until_the_pq_tax_code_is_set() {
+        let mut f = enabled();
+        ctx("owner.near", 0);
+        f.set_tax_token_code_hash(Some(TAX_HASH.into()));
+        assert_eq!(f.get_pq(None), (true, false, false));
+        ctx_pq("alice.near", quote2(&f, true, true));
+        let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(pq_tax_args("QCAT")))));
+        assert_eq!(m, "post-quantum coins with a tax are not enabled yet");
+        assert_eq!(f.next_id, 0, "nothing was created");
+        assert!(f.launches.get(&0).is_none() && f.token_index.get(&"qcat.nearlytrade.near".parse::<AccountId>().unwrap()).is_none());
+        assert!(!is_pq(0) && tax_opts(0).is_none() && slug_count("qcat") == 0, "no mark, no tax record, no name taken");
+        assert!(calls().is_empty() && transfers().is_empty(), "nothing went out");
+        assert!(get_logs().is_empty(), "{:?}", get_logs());
+
+        ctx("owner.near", 0);
+        f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()));
+        ctx_pq("alice.near", quote2(&f, true, true));
+        drop(f.launch(pq_tax_args("QCAT")));
+        assert_eq!(f.next_id, 1);
+        assert!(is_pq(0) && tax_opts(0).is_some());
+        assert_eq!(code_of("qcat.nearlytrade.near"), code(PQ_TAX_HASH));
+    }
+
+    #[test]
+    fn a_pq_launch_pays_for_the_bytes_of_its_rules_and_its_vault() {
+        let mut f = enabled();
+        ctx_pq("alice.near", 0);
+
+        let plain = f.internal_cost(0, json_len(&"QCAT".to_string()) + 4, 8, 0, false, false, f.pool_fronted(), false).total.0;
+        ctx_pq("alice.near", plain);
+        let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(pq_args("QCAT")))));
+        assert!(m.contains("attached deposit below quote_launch"), "{m}");
+
+        let extra = PQ_EXTRA_BYTES * STORAGE_PRICE_PER_BYTE;
+        ctx_pq("alice.near", plain + extra - 1);
+        let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(pq_args("QCAT")))));
+        assert!(m.contains("attached deposit below quote_launch"), "{m}");
+        ctx_pq("alice.near", plain + extra);
+        drop(f.launch(pq_args("QCAT")));
+        assert!(is_pq(f.next_id - 1));
+        assert!(quote(&f, true) >= plain + extra, "quote_launch(pq: true) covers it");
+    }
+
+
+
+    #[test]
+    fn the_rules_of_a_pq_coin_stay_inside_the_bytes_the_launch_pays_for() {
+        let a = |s: &str| -> AccountId { s.parse().unwrap() };
+
+        let long = |tail: &str| format!("{}{}", "a".repeat(64 - tail.len()), tail);
+        let (me, dcl, locker) = (a("nearlytrade.near"), a("dclv2.ref-labs.near"), a("lock_99.nearlytrade.near"));
+        let (token, seller) = (long(".nearlytrade.near"), a(&long(".near")));
+
+
+        let room = (PQ_EXTRA_BYTES - 5_000) as usize - 45;
+        let mut most = 0;
+        for quote in ["wrap.near".to_string(), long(".near")] {
+
+            for window in [false, true] {
+                let rules = TokenRules {
+                    max_wallet_bps: if window { u16::MAX } else { 0 },
+                    until_ms: u64::MAX.to_string(),
+                    exempt: if window { vec![me.clone(), dcl.clone(), locker.clone(), seller.clone()] } else { vec![] },
+                    pq: Some(vec![me.clone(), locker.clone()]),
+                    pool: Some(format!("{}|{}|{}", token, quote, 10_000)),
+                    bouncer: Some(seller.clone()),
+                };
+                let n = near_sdk::serde_json::to_vec(&rules).unwrap().len();
+                println!("pq rules JSON: quote of {} chars, window {}: {} B of {} B", quote.len(), window, n, room);
+                assert!(n < room, "{n} B of rules, {room} B paid for");
+                most = most.max(n);
+            }
+        }
+        assert_eq!(most, 479, "the longest rules a post-quantum coin can get");
+    }
+
+
+    #[test]
+    fn the_fee_seller_is_the_bouncer_of_a_pq_coin() {
+        let mut f = enabled();
+        ctx("owner.near", 0);
+        f.set_tax_seller(Some("feeswap.near".parse().unwrap()));
+        ctx_pq("alice.near", quote(&f, true));
+        drop(f.launch(pq_args("QCAT")));
+        let c = calls();
+        let new = c.iter().find(|c| c.1 == "new").expect("token init");
+        let init: near_sdk::serde_json::Value = near_sdk::serde_json::from_str(&new.2).unwrap();
+        assert_eq!(init["rules"]["bouncer"], near_sdk::serde_json::json!("feeswap.near"), "{}", new.2);
+        ctx_pq("alice.near", quote(&f, false));
+        drop(f.launch(args("DOG")));
+        let c = calls();
+        let plain = c.iter().filter(|c| c.1 == "new").last().expect("token init");
+        assert!(!plain.2.contains("bouncer"), "{}", plain.2);
+    }
+
+
+
+    #[test]
+    fn a_pq_launch_costs_exactly_the_extra_bytes_more_than_the_same_plain_launch() {
+        let mut f = enabled();
+        let extra = PQ_EXTRA_BYTES * STORAGE_PRICE_PER_BYTE;
+        assert_eq!(extra, 56_000_000_000_000_000_000_000, "0.056 NEAR");
+
+        for (icon, dev, text, fee) in [(0, None, None, None), (4_000, Some(U128(3 * 10u128.pow(24))), Some(50), Some(400))] {
+            let plain = f.quote_launch(icon, dev, None, text, fee, Some(false));
+            let pq = f.quote_launch(icon, dev, None, text, fee, Some(true));
+            assert_eq!(pq.total.0, plain.total.0 + extra);
+            assert_eq!(pq.token_storage.0, plain.token_storage.0 + extra);
+            assert_eq!(
+                (pq.launch_fee.0, pq.record_storage.0, pq.pool_create.0, pq.dcl_storage.0, pq.dev_buy.0, pq.floor_order.0),
+                (plain.launch_fee.0, plain.record_storage.0, plain.pool_create.0, plain.dcl_storage.0, plain.dev_buy.0, plain.floor_order.0)
+            );
+        }
+
+        let cost = |f: &Factory, pq: bool| f.internal_cost(0, json_len(&"QCAT".to_string()) + 4, 8, 0, false, pq, f.pool_fronted(), false);
+        let to_token = |token: &str| transfers().into_iter().filter(|t| t.0 == token).map(|t| t.1).sum::<u128>();
+        let (plain, pq) = (cost(&f, false), cost(&f, true));
+        assert_eq!(pq.total.0, plain.total.0 + extra);
+        ctx_pq("alice.near", pq.total.0 - 1);
+        let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(pq_args("QCAT")))));
+        assert!(m.contains("attached deposit below quote_launch"), "{m}");
+        ctx_pq("alice.near", pq.total.0);
+        drop(f.launch(pq_args("QCAT")));
+        assert!(is_pq(f.next_id - 1));
+        let funded_pq = to_token("qcat.nearlytrade.near");
+        assert_eq!(funded_pq, pq.token_storage.0 - FT_STORAGE_REG.as_yoctonear(), "the token account gets it all but the creator's registration");
+        assert!(transfers().iter().all(|t| t.0 != "alice.near"), "an exact deposit leaves nothing to send back");
+        let plain = cost(&f, false);
+        ctx_pq("alice.near", plain.total.0);
+        drop(f.launch(args("QDOG")));
+        assert!(!is_pq(f.next_id - 1));
+        let funded_plain = to_token("qdog.nearlytrade.near");
+        assert_eq!(funded_plain, plain.token_storage.0 - FT_STORAGE_REG.as_yoctonear());
+        assert_eq!(funded_pq, funded_plain + extra);
+    }
+
+
+
+    #[test]
+    fn the_plain_quote_and_the_tax_quote_are_unchanged() {
+        let f = enabled();
+        let byte = STORAGE_PRICE_PER_BYTE;
+        let record = (RECORD_BASE_BYTES + (MAX_TEXT_BYTES + MAX_LINKS_BYTES) as u128) * byte;
+        let pool = if f.pool_fronted() { DCL_POOL_CHARGE } else { DCL_POOL_CREATE }.as_yoctonear();
+        let fixed = f.config.launch_fee.0 + record + pool + f.dcl_storage(f.next_id);
+        for (icon, dev) in [(0u32, 0u128), (4_000, 3 * 10u128.pow(24))] {
+            let plain = (TOKEN_BASE_STORAGE_BYTES + icon as u128 + MAX_TOKEN_TEXT_BYTES as u128) * byte + FT_STORAGE_REG.as_yoctonear();
+            let tax = plain + TAX_EXTRA_BYTES * byte;
+            if icon == 0 {
+                assert_eq!((plain, tax), (12_650_000_000_000_000_000_000, 18_650_000_000_000_000_000_000));
+            }
+            for (arg, want) in [(None, plain), (Some(false), plain), (Some(true), tax)] {
+                for pq in [None, Some(false)] {
+                    let q = f.quote_launch(icon, (dev > 0).then_some(U128(dev)), arg, None, None, pq);
+                    assert_eq!(q.token_storage.0, want, "tax {arg:?}, pq {pq:?}");
+                    assert_eq!(q.total.0, fixed + want + dev, "tax {arg:?}, pq {pq:?}");
+                    assert_eq!((q.launch_fee.0, q.record_storage.0, q.pool_create.0, q.dev_buy.0, q.floor_order.0), (f.config.launch_fee.0, record, pool, dev, 0));
+                }
+            }
+        }
+
+        assert_eq!(f.token_storage_of(100, 20, false, false), (TOKEN_BASE_STORAGE_BYTES + 120) * byte + FT_STORAGE_REG.as_yoctonear());
+        assert_eq!(f.token_storage_of(100, 20, true, false), (TOKEN_BASE_STORAGE_BYTES + 120 + TAX_EXTRA_BYTES) * byte + FT_STORAGE_REG.as_yoctonear());
+        assert_eq!(f.token_storage_of(100, 20, false, true), (TOKEN_BASE_STORAGE_BYTES + 120 + PQ_EXTRA_BYTES) * byte + FT_STORAGE_REG.as_yoctonear());
+    }
+
+
+    #[test]
+    fn a_quote_without_the_pq_argument_is_the_quote_with_pq_false() {
+        let f = enabled();
+        let js = |q: LaunchCost| near_sdk::serde_json::to_string(&q).unwrap();
+        for (icon, dev, tax, text, fee) in [
+            (0, None, None, None, None),
+            (0, None, Some(true), None, None),
+            (16_000, Some(U128(5 * 10u128.pow(24))), Some(false), Some(77), Some(2000)),
+            (300, None, Some(true), Some(0), Some(100)),
+        ] {
+            let (without, off, on) = (js(f.quote_launch(icon, dev, tax, text, fee, None)), js(f.quote_launch(icon, dev, tax, text, fee, Some(false))), js(f.quote_launch(icon, dev, tax, text, fee, Some(true))));
+            assert_eq!(without, off);
+            assert_ne!(without, on);
+        }
+    }
+
+
+
+
+    #[test]
+    fn a_failed_token_create_refunds_a_pq_launch_its_storage_with_the_extra() {
+        let mut f = enabled();
+        let extra = PQ_EXTRA_BYTES * STORAGE_PRICE_PER_BYTE;
+        let refunded = |f: &mut Factory, sym: &str, pq: bool| -> u128 {
+            let cost = f.internal_cost(0, json_len(&sym.to_string()) + sym.len(), 2 * sym.len(), 0, false, pq, f.pool_fronted(), false);
+            assert_eq!(cost.token_storage.0, f.token_storage_of(0, json_len(&sym.to_string()) + sym.len(), false, pq));
+            ctx_pq("alice.near", cost.total.0);
+            drop(f.launch(if pq { pq_args(sym) } else { args(sym) }));
+            let id = f.next_id - 1;
+            assert_eq!(is_pq(id), pq);
+            assert!(transfers().iter().all(|t| t.0 != "alice.near"), "an exact deposit leaves nothing to send back at launch");
+            let pool = l(f, id).pool_id.clone();
+            ctx("nearlytrade.near", 0);
+            drop(f.on_created(id, Some(true), Err(PromiseError::Failed), Ok(pool)));
+            assert!(l(f, id).step == Step::Failed);
+            let back: u128 = transfers().into_iter().filter(|t| t.0 == "alice.near").map(|t| t.1).sum();
+            assert_eq!(back, cost.token_storage.0, "{sym}: the creator gets the token storage back, all of it");
+            let ev = format!(r#""creator":"alice.near","amount":"{}""#, cost.token_storage.0);
+            assert!(get_logs().iter().any(|l| l.contains("token_storage_refunded") && l.contains(&ev)), "{:?}", get_logs());
+            back
+        };
+        let plain = refunded(&mut f, "QDOG", false);
+        let pq = refunded(&mut f, "QCAT", true);
+        assert_eq!(pq, plain + extra, "the post-quantum refund carries the extra");
+    }
+
+
+
+    #[test]
+    fn resume_funds_a_pq_token_with_the_extra() {
+        let mut f = enabled();
+        let extra = PQ_EXTRA_BYTES * STORAGE_PRICE_PER_BYTE;
+        let funded = |f: &mut Factory, sym: &str, pq: bool| -> u128 {
+            ctx_pq("alice.near", quote(f, pq));
+            drop(f.launch(if pq { pq_args(sym) } else { args(sym) }));
+            let id = f.next_id - 1;
+            park(f, id, Step::CreateToken);
+            ctx("bob.near", 0);
+            drop(f.resume(U64(id)));
+            let token = l(f, id).token.to_string();
+            let got: u128 = transfers().into_iter().filter(|t| t.0 == token).map(|t| t.1).sum();
+            assert_eq!(got, f.token_storage_of(0, json_len(&sym.to_string()) + sym.len(), false, pq) - FT_STORAGE_REG.as_yoctonear());
+            got
+        };
+        let plain = funded(&mut f, "QDOG", false);
+        let pq = funded(&mut f, "QCAT", true);
+        assert_eq!(pq, plain + extra);
+    }
+
+    #[test]
+    fn only_the_owner_sets_the_code_and_none_switches_it_off() {
+        let mut f = enabled();
+        ctx("mallory.near", 0);
+        let m = panics(std::panic::AssertUnwindSafe(|| f.set_pq_token_code_hash(Some(PQ_HASH.into()))));
+        assert!(!m.is_empty(), "owner only");
+        ctx("owner.near", 0);
+        f.set_pq_token_code_hash(None);
+        assert_eq!(f.get_pq(None), (false, false, false));
+    }
+
+
+
+
+
+
+    fn old_init(sym: &str, rules: &str, tax: &str) -> String {
+        [
+            r#"{"owner_id":"lock.near","total_supply":"1000000000000000000000000000","metadata":{"spec":"ft-1.0.0","name":""#, sym, r#"","symbol":""#, sym,
+            r#"","icon":null,"reference":null,"reference_hash":null,"decimals":18},"rules":"#, rules, tax, "}",
+        ].concat()
+    }
+    const OLD_WINDOW: &str = r#"{"max_wallet_bps":400,"until_ms":"1700000000000","exempt":["nearlytrade.near","dclv2.ref-labs.near","lock.near","feeswap.near"]}"#;
+    const OLD_TAX: &str = r#","tax":{"buy_bps":300,"sell_bps":200,"pairs":["dclv2.ref-labs.near"],"admin":"nearlytrade.near","exempt":["lock.near"]}"#;
+    const OLD_TAX_SELLER: &str = r#","tax":{"buy_bps":300,"sell_bps":200,"pairs":["dclv2.ref-labs.near"],"admin":"nearlytrade.near","exempt":["lock.near","feeswap.near"]}"#;
+
+    fn old_pq_rules(token: &str, window: bool, seller: bool) -> String {
+        format!(
+            r#"{{"max_wallet_bps":{},"until_ms":"1700000000000","exempt":[{}],"pq":["nearlytrade.near","lock.near"],"pool":"{}|wrap.near|10000"{}}}"#,
+            if window { 400 } else { 0 },
+            if window { r#""nearlytrade.near","dclv2.ref-labs.near","lock.near","feeswap.near""# } else { "" },
+            token,
+            if seller { r#","bouncer":"feeswap.near""# } else { "" },
+        )
+    }
+    const OLD_PLAIN_QUOTE: &str = r#"{"launch_fee":"0","token_storage":"12650000000000000000000","record_storage":"42400000000000000000000","pool_create":"14000000000000000000000","dcl_storage":"500000000000000000000000","dev_buy":"0","floor_order":"0","total":"569050000000000000000000"}"#;
+    const OLD_TAX_QUOTE: &str = r#"{"launch_fee":"0","token_storage":"18650000000000000000000","record_storage":"42400000000000000000000","pool_create":"14000000000000000000000","dcl_storage":"500000000000000000000000","dev_buy":"0","floor_order":"0","total":"575050000000000000000000"}"#;
+    const OLD_PQ_QUOTE: &str = r#"{"launch_fee":"0","token_storage":"68650000000000000000000","record_storage":"42400000000000000000000","pool_create":"14000000000000000000000","dcl_storage":"500000000000000000000000","dev_buy":"0","floor_order":"0","total":"625050000000000000000000"}"#;
+    const OLD_PQ_TAX_QUOTE: &str = r#"{"launch_fee":"0","token_storage":"74650000000000000000000","record_storage":"42400000000000000000000","pool_create":"14000000000000000000000","dcl_storage":"500000000000000000000000","dev_buy":"0","floor_order":"0","total":"631050000000000000000000"}"#;
+    fn quote_json(f: &Factory, tax: Option<bool>, pq: Option<bool>) -> String {
+        near_sdk::serde_json::to_string(&f.quote_launch(0, None, tax, None, None, pq)).unwrap()
+    }
+    fn token_of(sym: &str) -> String { format!("{}.nearlytrade.near", sym.to_lowercase()) }
+
+
+
+    #[test]
+    fn a_pq_launch_with_a_tax_launches_on_the_pq_tax_code_with_its_rules_and_its_tax() {
+        let mut f = tax_enabled();
+        assert_eq!(f.get_pq(None), (true, false, true));
+        let go = |f: &mut Factory, sym: &str, want: String| -> near_sdk::serde_json::Value {
+            assert_eq!(quote_json(f, Some(true), Some(true)), OLD_PQ_TAX_QUOTE);
+            ctx_pq("alice.near", quote2(f, true, true));
+            drop(f.launch(pq_tax_args(sym)));
+            let id = f.next_id - 1;
+            assert!(is_pq(id) && tax_opts(id).is_some());
+            assert_eq!(f.get_pq(Some(U64(id))), (true, true, true));
+            let logs = get_logs();
+            assert!(logs.iter().any(|l| l.contains("pq_coin")) && logs.iter().any(|l| l.contains("tax_opts")), "{:?}", logs);
+            let token = token_of(sym);
+            assert_eq!(code_of(&token), code(PQ_TAX_HASH), "{sym}: created on the post-quantum tax code");
+            let new = init_of(&token);
+            assert_eq!(new, want, "{sym}");
+
+            assert_eq!(transfers(), vec![("alice.near".to_string(), 28_640_000_000_000_000_000_000u128), (token, 72_080_000_000_000_000_000_000u128)]);
+            near_sdk::serde_json::from_str(&new).unwrap()
+        };
+        let init = go(&mut f, "QCAT", old_init("QCAT", &old_pq_rules("qcat.nearlytrade.near", false, false), OLD_TAX));
+        let locker = f.locker_for(0).to_string();
+        assert_eq!(init["rules"]["pq"], near_sdk::serde_json::json!(["nearlytrade.near", locker]));
+        assert_eq!(init["rules"]["pool"], near_sdk::serde_json::json!(l(&f, 0).pool_id));
+        assert!(init["rules"].get("bouncer").is_none(), "no fee seller is set yet");
+        assert_eq!(init["tax"], near_sdk::serde_json::json!({"buy_bps": 300, "sell_bps": 200, "pairs": ["dclv2.ref-labs.near"], "admin": "nearlytrade.near", "exempt": [locker]}));
+
+        ctx("owner.near", 0);
+        f.set_tax_seller(Some("feeswap.near".parse().unwrap()));
+        let init = go(&mut f, "QDOG", old_init("QDOG", &old_pq_rules("qdog.nearlytrade.near", false, true), OLD_TAX_SELLER));
+        assert_eq!(init["rules"]["bouncer"], near_sdk::serde_json::json!("feeswap.near"));
+        assert_eq!(init["tax"]["exempt"], near_sdk::serde_json::json!([locker, "feeswap.near"]));
+
+        f.config.max_wallet_bps = 400;
+        go(&mut f, "QFOX", old_init("QFOX", &old_pq_rules("qfox.nearlytrade.near", true, true), OLD_TAX_SELLER));
+
+        f.config.max_wallet_bps = 0;
+        ctx_pq("alice.near", quote2(&f, true, true));
+        drop(f.launch(pq_tax_args("ZED")));
+        assert_eq!(code_of("zed.nearlytrade.near"), code(PQ_TAX_HASH));
+        let new = init_of("zed.nearlytrade.near");
+        assert!(new.contains(r#""pool":"wrap.near|zed.nearlytrade.near|10000","bouncer":"feeswap.near"},"tax":{"buy_bps":300"#), "{new}");
+    }
+
+
+
+    #[test]
+    fn each_kind_of_launch_is_created_on_its_own_code() {
+        let mut f = tax_enabled();
+        ctx("owner.near", 0);
+        f.set_tax_seller(Some("feeswap.near".parse().unwrap()));
+        let go = |f: &mut Factory, sym: &str, tax: bool, pq: bool| -> (String, near_sdk::serde_json::Value) {
+            ctx_pq("alice.near", quote2(f, tax, pq));
+            drop(f.launch(kind_args(sym, tax, pq)));
+            let id = f.next_id - 1;
+            assert_eq!((tax_opts(id).is_some(), is_pq(id)), (tax, pq), "{sym}");
+            (code_of(&token_of(sym)), near_sdk::serde_json::from_str(&init_of(&token_of(sym))).unwrap())
+        };
+        let plain = go(&mut f, "DOG", false, false);
+        let tax = go(&mut f, "TDOG", true, false);
+        let pq = go(&mut f, "QDOG", false, true);
+        let both = go(&mut f, "QCAT", true, true);
+        assert_eq!((plain.0, tax.0, pq.0, both.0), (code(PLAIN_HASH), code(TAX_HASH), code(PQ_HASH), code(PQ_TAX_HASH)));
+        assert_eq!(both.1["tax"], tax.1["tax"], "the tax JSON a tax launch gets");
+        assert!(tax.1["tax"].is_object() && plain.1.get("tax").is_none() && pq.1.get("tax").is_none());
+        assert_eq!((&both.1["rules"]["pq"], &both.1["rules"]["bouncer"]), (&pq.1["rules"]["pq"], &pq.1["rules"]["bouncer"]));
+        assert_eq!(both.1["rules"]["pool"], near_sdk::serde_json::json!("qcat.nearlytrade.near|wrap.near|10000"));
+        assert_eq!(pq.1["rules"]["pool"], near_sdk::serde_json::json!("qdog.nearlytrade.near|wrap.near|10000"));
+        assert!(plain.1["rules"].is_null() && tax.1["rules"].is_null(), "no rules without the post-quantum option (the window is off)");
+    }
+
+
+
+    #[test]
+    fn a_pq_launch_with_a_tax_still_needs_what_each_side_needs() {
+        let refused = |f: &mut Factory, a: LaunchArgs, pq_signer: bool| -> String {
+            let deposit = quote2(f, true, true);
+            if pq_signer { ctx_pq("alice.near", deposit) } else { ctx("alice.near", deposit) }
+            let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(a))));
+            assert_eq!(f.next_id, 0, "nothing was created");
+            assert!(calls().is_empty() && transfers().is_empty());
+            m
+        };
+        let mut f = tax_enabled();
+
+        assert_eq!(refused(&mut f, pq_tax_args("QCAT"), false), "post-quantum coin: launch it from a wallet with a post-quantum key");
+
+        let over = LaunchArgs { tax: Some(TaxArgs { buy_bps: MAX_TAX_BPS + 1, ..a_tax() }), ..pq_args("QCAT") };
+        assert_eq!(refused(&mut f, over, true), "tax: max 4% a side (1% pool fee + 4% = 5%)");
+        let shares = LaunchArgs { tax: Some(TaxArgs { holders_bps: 2_999, ..a_tax() }), ..pq_args("QCAT") };
+        assert_eq!(refused(&mut f, shares, true), "tax shares must total 100%");
+
+        ctx("owner.near", 0);
+        f.set_tax_token_code_hash(None);
+        assert_eq!(refused(&mut f, pq_tax_args("QCAT"), true), "tax launches are not enabled yet");
+
+        ctx("owner.near", 0);
+        f.set_tax_token_code_hash(Some(TAX_HASH.into()));
+        f.set_pq_token_code_hash(None);
+        assert_eq!(refused(&mut f, pq_tax_args("QCAT"), true), "post-quantum coins are not enabled yet");
+
+        ctx("owner.near", 0);
+        f.set_pq_token_code_hash(Some(PQ_HASH.into()));
+        ctx_pq("alice.near", quote2(&f, true, true));
+        drop(f.launch(pq_tax_args("QCAT")));
+        assert_eq!((f.next_id, code_of("qcat.nearlytrade.near")), (1, code(PQ_TAX_HASH)));
+    }
+
+
+
+    #[test]
+    fn a_pq_launch_without_a_tax_needs_only_the_plain_pq_code() {
+        let mut f = enabled();
+        assert!(tax_code_hash().is_none() && pq_tax_code_hash().is_none());
+        assert_eq!(f.get_pq(None), (true, false, false));
+        ctx_pq("alice.near", quote2(&f, false, true));
+        drop(f.launch(pq_args("QCAT")));
+        assert!(is_pq(0) && tax_opts(0).is_none());
+        assert_eq!(code_of("qcat.nearlytrade.near"), code(PQ_HASH));
+        assert_eq!(init_of("qcat.nearlytrade.near"), old_init("QCAT", &old_pq_rules("qcat.nearlytrade.near", false, false), ""));
+        let zero = TaxArgs { buy_bps: 0, sell_bps: 0, creator_bps: 10_000, burn_bps: 0, holders_bps: 0 };
+        ctx_pq("alice.near", quote2(&f, false, true));
+        drop(f.launch(LaunchArgs { tax: Some(zero), ..pq_args("QDOG") }));
+        assert!(is_pq(1) && tax_opts(1).is_none());
+        assert_eq!(code_of("qdog.nearlytrade.near"), code(PQ_HASH));
+        assert_eq!(init_of("qdog.nearlytrade.near"), old_init("QDOG", &old_pq_rules("qdog.nearlytrade.near", false, false), ""));
+        assert_eq!(transfers(), vec![("alice.near".to_string(), 28_640_000_000_000_000_000_000u128), ("qdog.nearlytrade.near".to_string(), 66_080_000_000_000_000_000_000u128)]);
+    }
+
+
+
+    fn tax_launches_are_what_they_were(all_codes: bool) {
+        let mut f = factory();
+        ctx("owner.near", 0);
+        f.set_tax_token_code_hash(Some(TAX_HASH.into()));
+        if all_codes {
+            f.set_pq_token_code_hash(Some(PQ_HASH.into()));
+            f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()));
+        }
+
+        let pq = all_codes.then_some(false);
+        let go = |f: &mut Factory, sym: &str, want: String| {
+            for q in [None, Some(false)] {
+                assert_eq!(quote_json(f, Some(true), q), OLD_TAX_QUOTE);
+            }
+
+            ctx("alice.near", 575_050_000_000_000_000_000_000);
+            drop(f.launch(LaunchArgs { tax: Some(a_tax()), pq, ..args(sym) }));
+            let id = f.next_id - 1;
+            assert!(!is_pq(id) && tax_opts(id).is_some());
+            assert_eq!(f.get_pq(Some(U64(id))), (all_codes, false, all_codes));
+            assert!(get_logs().iter().all(|l| !l.contains("pq_coin")));
+            let token = token_of(sym);
+            assert_eq!(init_of(&token), want, "{sym}");
+            assert_eq!(code_of(&token), code(TAX_HASH), "{sym}");
+            assert_eq!(transfers(), vec![("alice.near".to_string(), 28_640_000_000_000_000_000_000u128), (token, 16_080_000_000_000_000_000_000u128)]);
+        };
+        go(&mut f, "TCAT", old_init("TCAT", "null", OLD_TAX));
+        ctx("owner.near", 0);
+        f.set_tax_seller(Some("feeswap.near".parse().unwrap()));
+        go(&mut f, "TDOG", old_init("TDOG", "null", OLD_TAX_SELLER));
+        f.config.max_wallet_bps = 400;
+        go(&mut f, "TFOX", old_init("TFOX", OLD_WINDOW, OLD_TAX_SELLER));
+    }
+    #[test]
+    fn a_tax_launch_without_pq_is_what_it_was() { tax_launches_are_what_they_were(false) }
+    #[test]
+    fn a_tax_launch_without_pq_is_what_it_was_with_every_code_set() { tax_launches_are_what_they_were(true) }
+
+
+    fn untaxed_launches_are_what_they_were(all_codes: bool) {
+        let mut f = enabled();
+        if all_codes {
+            ctx("owner.near", 0);
+            f.set_tax_token_code_hash(Some(TAX_HASH.into()));
+            f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()));
+        }
+        let go = |f: &mut Factory, sym: &str, pq: bool, want: String| {
+            assert_eq!(quote_json(f, Some(false), Some(pq)), if pq { OLD_PQ_QUOTE } else { OLD_PLAIN_QUOTE });
+            assert_eq!(quote_json(f, None, pq.then_some(true)), if pq { OLD_PQ_QUOTE } else { OLD_PLAIN_QUOTE });
+            ctx_pq("alice.near", quote2(f, false, pq));
+            drop(f.launch(kind_args(sym, false, pq)));
+            let id = f.next_id - 1;
+            assert!(is_pq(id) == pq && tax_opts(id).is_none());
+            let token = token_of(sym);
+            assert_eq!(init_of(&token), want, "{sym}");
+            assert_eq!(code_of(&token), code(if pq { PQ_HASH } else { PLAIN_HASH }), "{sym}");
+            let (back, funded) = if pq { (28_640_000_000_000_000_000_000, 66_080_000_000_000_000_000_000) } else { (28_680_000_000_000_000_000_000u128, 10_060_000_000_000_000_000_000u128) };
+            assert_eq!(transfers(), vec![("alice.near".to_string(), back), (token, funded)]);
+        };
+        go(&mut f, "QCAT", true, old_init("QCAT", &old_pq_rules("qcat.nearlytrade.near", false, false), ""));
+        go(&mut f, "DOG", false, old_init("DOG", "null", ""));
+        ctx("owner.near", 0);
+        f.set_tax_seller(Some("feeswap.near".parse().unwrap()));
+        go(&mut f, "QDOG", true, old_init("QDOG", &old_pq_rules("qdog.nearlytrade.near", false, true), ""));
+        f.config.max_wallet_bps = 400;
+        go(&mut f, "QFOX", true, old_init("QFOX", &old_pq_rules("qfox.nearlytrade.near", true, true), ""));
+        go(&mut f, "FOX", false, old_init("FOX", OLD_WINDOW, ""));
+    }
+    #[test]
+    fn a_pq_launch_and_a_plain_launch_are_what_they_were() { untaxed_launches_are_what_they_were(false) }
+    #[test]
+    fn a_pq_launch_and_a_plain_launch_are_what_they_were_with_every_code_set() { untaxed_launches_are_what_they_were(true) }
+
+
+
+    #[test]
+    fn a_pq_launch_with_a_tax_costs_exactly_both_extras_more_than_the_same_plain_launch() {
+        let mut f = tax_enabled();
+        let byte = STORAGE_PRICE_PER_BYTE;
+        let (tax_extra, pq_extra) = (TAX_EXTRA_BYTES * byte, PQ_EXTRA_BYTES * byte);
+        assert_eq!(tax_extra + pq_extra, 62_000_000_000_000_000_000_000, "0.062 NEAR");
+
+        for (icon, dev, text) in [(0, None, None), (4_000, Some(U128(3 * 10u128.pow(24))), Some(50))] {
+            let q = |tax: bool, pq: bool| f.quote_launch(icon, dev, Some(tax), text, None, Some(pq));
+            let (plain, tax, pq, both) = (q(false, false), q(true, false), q(false, true), q(true, true));
+            assert_eq!(both.total.0, plain.total.0 + tax_extra + pq_extra);
+            assert_eq!(both.token_storage.0, plain.token_storage.0 + tax_extra + pq_extra);
+            assert_eq!((both.total.0, both.total.0), (tax.total.0 + pq_extra, pq.total.0 + tax_extra));
+            assert_eq!(
+                (both.launch_fee.0, both.record_storage.0, both.pool_create.0, both.dcl_storage.0, both.dev_buy.0, both.floor_order.0),
+                (plain.launch_fee.0, plain.record_storage.0, plain.pool_create.0, plain.dcl_storage.0, plain.dev_buy.0, plain.floor_order.0)
+            );
+        }
+
+        assert_eq!(
+            [(false, false), (true, false), (false, true), (true, true)].map(|(tax, pq)| quote_json(&f, Some(tax), Some(pq))),
+            [OLD_PLAIN_QUOTE, OLD_TAX_QUOTE, OLD_PQ_QUOTE, OLD_PQ_TAX_QUOTE].map(String::from)
+        );
+        assert_eq!(f.token_storage_of(100, 20, true, true), (TOKEN_BASE_STORAGE_BYTES + 120 + TAX_EXTRA_BYTES + PQ_EXTRA_BYTES) * byte + FT_STORAGE_REG.as_yoctonear());
+
+        let cost = |f: &Factory, tax: bool, pq: bool| f.internal_cost(0, json_len(&"QCAT".to_string()) + 4, 8, 0, tax, pq, f.pool_fronted(), false);
+        let to_token = |token: &str| transfers().into_iter().filter(|t| t.0 == token).map(|t| t.1).sum::<u128>();
+        let (plain, both) = (cost(&f, false, false), cost(&f, true, true));
+        assert_eq!(both.total.0, plain.total.0 + tax_extra + pq_extra);
+
+        for short in [both.total.0 - 1, plain.total.0 + pq_extra, plain.total.0 + tax_extra] {
+            ctx_pq("alice.near", short);
+            let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(pq_tax_args("QCAT")))));
+            assert_eq!(m, "attached deposit below quote_launch(...).total");
+        }
+        ctx_pq("alice.near", both.total.0);
+        drop(f.launch(pq_tax_args("QCAT")));
+        assert!(is_pq(f.next_id - 1) && tax_opts(f.next_id - 1).is_some());
+        let funded_both = to_token("qcat.nearlytrade.near");
+        assert_eq!(funded_both, both.token_storage.0 - FT_STORAGE_REG.as_yoctonear(), "the token account gets it all but the creator's registration");
+        assert!(transfers().iter().all(|t| t.0 != "alice.near"), "an exact deposit leaves nothing to send back");
+        let plain = cost(&f, false, false);
+        ctx_pq("alice.near", plain.total.0);
+        drop(f.launch(args("QDOG")));
+        let funded_plain = to_token("qdog.nearlytrade.near");
+        assert_eq!(funded_plain, plain.token_storage.0 - FT_STORAGE_REG.as_yoctonear());
+        assert_eq!(funded_both, funded_plain + tax_extra + pq_extra);
+    }
+
+
+
+    #[test]
+    fn a_failed_token_create_refunds_a_pq_tax_launch_its_storage_with_both_extras() {
+        let mut f = tax_enabled();
+        let byte = STORAGE_PRICE_PER_BYTE;
+        let refunded = |f: &mut Factory, sym: &str, tax: bool, pq: bool| -> u128 {
+            let cost = f.internal_cost(0, json_len(&sym.to_string()) + sym.len(), 2 * sym.len(), 0, tax, pq, f.pool_fronted(), false);
+            assert_eq!(cost.token_storage.0, f.token_storage_of(0, json_len(&sym.to_string()) + sym.len(), tax, pq));
+            ctx_pq("alice.near", cost.total.0);
+            drop(f.launch(kind_args(sym, tax, pq)));
+            let id = f.next_id - 1;
+            assert_eq!((tax_opts(id).is_some(), is_pq(id)), (tax, pq));
+            assert!(transfers().iter().all(|t| t.0 != "alice.near"), "an exact deposit leaves nothing to send back at launch");
+            let pool = l(f, id).pool_id.clone();
+            ctx("nearlytrade.near", 0);
+            drop(f.on_created(id, Some(true), Err(PromiseError::Failed), Ok(pool)));
+            assert!(l(f, id).step == Step::Failed);
+            let back: u128 = transfers().into_iter().filter(|t| t.0 == "alice.near").map(|t| t.1).sum();
+            assert_eq!(back, cost.token_storage.0, "{sym}: the creator gets the token storage back, all of it");
+            let ev = format!(r#""creator":"alice.near","amount":"{}""#, cost.token_storage.0);
+            assert!(get_logs().iter().any(|l| l.contains("token_storage_refunded") && l.contains(&ev)), "{:?}", get_logs());
+            back
+        };
+        let plain = refunded(&mut f, "QDOG", false, false);
+        let tax = refunded(&mut f, "TDOG", true, false);
+        let pq = refunded(&mut f, "QCAT", false, true);
+        let both = refunded(&mut f, "TCAT", true, true);
+        assert_eq!((tax, pq), (plain + TAX_EXTRA_BYTES * byte, plain + PQ_EXTRA_BYTES * byte));
+        assert_eq!(both, plain + (TAX_EXTRA_BYTES + PQ_EXTRA_BYTES) * byte, "the refund carries both extras");
+    }
+
+
+
+
+    #[test]
+    fn resume_creates_a_pq_tax_token_on_its_code_with_both_extras() {
+        let mut f = tax_enabled();
+        let byte = STORAGE_PRICE_PER_BYTE;
+        let resumed = |f: &mut Factory, sym: &str, tax: bool, pq: bool| -> (u128, String, String) {
+            ctx_pq("alice.near", quote2(f, tax, pq));
+            drop(f.launch(kind_args(sym, tax, pq)));
+            let id = f.next_id - 1;
+            let first = init_of(&token_of(sym));
+            park(f, id, Step::CreateToken);
+            ctx("bob.near", 0);
+            drop(f.resume(U64(id)));
+            let token = l(f, id).token.to_string();
+            let got: u128 = transfers().into_iter().filter(|t| t.0 == token).map(|t| t.1).sum();
+            assert_eq!(got, f.token_storage_of(0, json_len(&sym.to_string()) + sym.len(), tax, pq) - FT_STORAGE_REG.as_yoctonear());
+            assert_eq!(init_of(&token), first, "{sym}: the resume sends the launch's own init again");
+            (got, code_of(&token), first)
+        };
+        let plain = resumed(&mut f, "QDOG", false, false);
+        let tax = resumed(&mut f, "TDOG", true, false);
+        let pq = resumed(&mut f, "QCAT", false, true);
+        let both = resumed(&mut f, "TCAT", true, true);
+        assert_eq!((tax.0, pq.0), (plain.0 + TAX_EXTRA_BYTES * byte, plain.0 + PQ_EXTRA_BYTES * byte));
+        assert_eq!(both.0, plain.0 + (TAX_EXTRA_BYTES + PQ_EXTRA_BYTES) * byte);
+        assert_eq!((plain.1, tax.1, pq.1, both.1), (code(PLAIN_HASH), code(TAX_HASH), code(PQ_HASH), code(PQ_TAX_HASH)));
+        assert_eq!(both.2, old_init("TCAT", &old_pq_rules("tcat.nearlytrade.near", false, false), OLD_TAX));
+    }
+
+
+
+    #[test]
+    fn get_pq_answers_three_values_in_each_state() {
+        let mut f = factory();
+
+        assert_eq!(f.get_pq(None), (false, false, false));
+
+        ctx("owner.near", 0);
+        f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()));
+        assert_eq!(f.get_pq(None), (false, false, false));
+        f.set_tax_token_code_hash(Some(TAX_HASH.into()));
+        assert_eq!(f.get_pq(None), (false, false, false));
+
+        f.set_pq_token_code_hash(Some(PQ_HASH.into()));
+        assert_eq!(f.get_pq(None), (true, false, true));
+        assert_eq!(near_sdk::serde_json::to_string(&f.get_pq(None)).unwrap(), "[true,false,true]");
+
+        for (sym, tax, pq) in [("DOG", false, false), ("TDOG", true, false), ("QDOG", false, true), ("QCAT", true, true)] {
+            ctx_pq("alice.near", quote2(&f, tax, pq));
+            drop(f.launch(kind_args(sym, tax, pq)));
+        }
+        assert_eq!([0, 1, 2, 3].map(|i| f.get_pq(Some(U64(i)))), [(true, false, true), (true, false, true), (true, true, true), (true, true, true)]);
+        assert_eq!(f.get_pq(Some(U64(99))), (true, false, true), "an id that is no launch");
+
+        ctx("owner.near", 0);
+        f.set_pq_tax_token_code_hash(None);
+        assert_eq!((f.get_pq(None), f.get_pq(Some(U64(2))), f.get_pq(Some(U64(3)))), ((true, false, false), (true, true, false), (true, true, false)));
+        assert_eq!(near_sdk::serde_json::to_string(&f.get_pq(Some(U64(3)))).unwrap(), "[true,true,false]");
+
+        f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()));
+        f.set_pq_token_code_hash(None);
+        assert_eq!((f.get_pq(None), f.get_pq(Some(U64(3))), f.get_pq(Some(U64(1)))), ((false, false, false), (false, true, false), (false, false, false)));
+
+        f.set_pq_token_code_hash(Some(PQ_HASH.into()));
+        f.set_tax_token_code_hash(None);
+        assert_eq!(f.get_pq(None), (true, false, true));
+    }
+
+
+    #[test]
+    fn only_the_owner_sets_the_pq_tax_code_and_none_switches_it_off() {
+        let mut f = enabled();
+        ctx("owner.near", 0);
+        f.set_tax_token_code_hash(Some(TAX_HASH.into()));
+        for who in ["mallory.near", "alice.near", "nearlytrade.near"] {
+            ctx(who, 0);
+            let m = panics(std::panic::AssertUnwindSafe(|| f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()))));
+            assert_eq!(m, "owner only", "{who}");
+            ctx(who, 0);
+            let m = panics(std::panic::AssertUnwindSafe(|| f.set_pq_tax_token_code_hash(None)));
+            assert_eq!(m, "owner only", "{who}");
+        }
+        assert!(pq_tax_code_hash().is_none());
+        ctx("owner.near", 0);
+        let m = panics(std::panic::AssertUnwindSafe(|| f.set_pq_tax_token_code_hash(Some("zz".into()))));
+        assert_eq!(m, "code hash must be 64 hex chars");
+        assert!(pq_tax_code_hash().is_none());
+        f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()));
+        assert_eq!(pq_tax_code_hash().map(hex32), Some(PQ_TAX_HASH.to_string()));
+        assert_eq!(env::storage_read(b"pqt").map(|b| b.len()), Some(32));
+        let others = |f: &Factory| (pq_code_hash().map(hex32), tax_code_hash().map(hex32), hex32(f.token_code_hash));
+        assert_eq!(others(&f), (Some(PQ_HASH.to_string()), Some(TAX_HASH.to_string()), PLAIN_HASH.to_string()));
+        assert_eq!(f.get_pq(None), (true, false, true));
+
+        f.set_pq_tax_token_code_hash(None);
+        assert!(pq_tax_code_hash().is_none() && !env::storage_has_key(PQ_TAX_CODE_KEY));
+        assert_eq!(others(&f), (Some(PQ_HASH.to_string()), Some(TAX_HASH.to_string()), PLAIN_HASH.to_string()));
+        assert_eq!(f.get_pq(None), (true, false, false));
+        ctx_pq("alice.near", quote2(&f, true, true));
+        let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(pq_tax_args("QCAT")))));
+        assert_eq!(m, "post-quantum coins with a tax are not enabled yet");
+        assert_eq!(f.next_id, 0);
+        ctx_pq("alice.near", quote2(&f, false, true));
+        drop(f.launch(pq_args("QCAT")));
+        assert_eq!((f.next_id, code_of("qcat.nearlytrade.near")), (1, code(PQ_HASH)));
+
+        ctx("owner.near", 0);
+        f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()));
+        f.set_pq_token_code_hash(None);
+        f.set_tax_token_code_hash(None);
+        assert_eq!(pq_tax_code_hash().map(hex32), Some(PQ_TAX_HASH.to_string()));
+    }
+
+
+
+    fn a_lower_tier_refuses_the_tax_of_a_pq_launch(fee: u32) {
+        let mut f = tax_enabled();
+        let deposit = f.quote_launch(0, None, Some(true), None, Some(fee), Some(true)).total.0;
+        ctx_pq("alice.near", deposit);
+        let m = panics(std::panic::AssertUnwindSafe(|| drop(f.launch(LaunchArgs { pool_fee: Some(fee), ..pq_tax_args("QCAT") }))));
+        assert_eq!(m, "pool_fee under 1%: no tax", "tier {fee}");
+        assert!(calls().is_empty() && transfers().is_empty(), "nothing went out");
+        assert!(!is_pq(0) && tax_opts(0).is_none());
+
+        let deposit = f.quote_launch(0, None, Some(false), None, Some(fee), Some(true)).total.0;
+        ctx_pq("alice.near", deposit);
+        drop(f.launch(LaunchArgs { pool_fee: Some(fee), ..pq_args("QDOG") }));
+        let id = f.next_id - 1;
+        assert!(is_pq(id) && tax_opts(id).is_none());
+        assert_eq!(l(&f, id).pool_id, format!("qdog.nearlytrade.near|wrap.near|{fee}"));
+        assert_eq!(code_of("qdog.nearlytrade.near"), code(PQ_HASH));
+    }
+    #[test]
+    fn a_pq_launch_with_a_tax_on_the_02pct_tier_is_still_refused_for_the_tax() { a_lower_tier_refuses_the_tax_of_a_pq_launch(2_000) }
+    #[test]
+    fn a_pq_launch_with_a_tax_on_the_004pct_tier_is_still_refused_for_the_tax() { a_lower_tier_refuses_the_tax_of_a_pq_launch(400) }
+    #[test]
+    fn a_pq_launch_with_a_tax_on_the_001pct_tier_is_still_refused_for_the_tax() { a_lower_tier_refuses_the_tax_of_a_pq_launch(100) }
+
+
+
+    #[test]
+    fn the_pq_tax_code_key_meets_no_other_raw_key() {
+        let mut f = factory();
+        let p_keys: Vec<(&str, Vec<u8>)> = vec![
+            ("pt: + id, a protocol token-fee slice", selling_key(1, "protocol", "token")),
+            ("pf: + id, its floor", sell_floor_key(1, "protocol", "token")),
+            ("pq: + id, a protocol quote-fee slice", selling_key(1, "protocol", "quote")),
+            ("pg: + id, its floor", sell_floor_key(1, "protocol", "quote")),
+            ("pf: + id, a full pool charge", pool_full_key(1)),
+            ("pow, the pending owner", PENDING_OWNER_KEY.to_vec()),
+            ("pqh, the post-quantum code", PQ_CODE_KEY.to_vec()),
+            ("pqc: + id, a post-quantum launch", pq_key(1)),
+        ];
+        assert_eq!(PQ_TAX_CODE_KEY, b"pqt".as_slice());
+        for (what, k) in &p_keys {
+            assert_eq!(k[0], b'p', "{what}");
+            assert_ne!(&k[..3], PQ_TAX_CODE_KEY, "{what}");
+        }
+        assert!(PQ_TAX_CODE_KEY[0] >= 0x06 && PQ_TAX_CODE_KEY[0] != b'S' && PQ_TAX_CODE_KEY[0] != b'L');
+
+        ctx("owner.near", 0);
+        f.set_tax_token_code_hash(Some(TAX_HASH.into()));
+        f.set_pq_token_code_hash(Some(PQ_HASH.into()));
+        f.set_pq_tax_token_code_hash(Some(PQ_TAX_HASH.into()));
+        assert_eq!((tax_code_hash().map(hex32), pq_code_hash().map(hex32), pq_tax_code_hash().map(hex32)), (Some(TAX_HASH.to_string()), Some(PQ_HASH.to_string()), Some(PQ_TAX_HASH.to_string())));
     }
 }

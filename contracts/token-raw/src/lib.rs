@@ -10,6 +10,18 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 #![no_std]
 #![allow(clippy::missing_safety_doc, static_mut_refs)]
 extern crate alloc;
@@ -59,6 +71,13 @@ const REG: u64 = 0;
 const TGAS: u64 = 1_000_000_000_000;
 const GAS_RESOLVE: u64 = 5 * TGAS;
 const GAS_RESERVE: u64 = 15 * TGAS;
+
+
+
+
+const GAS_BOUNCE_MIN: u64 = 90 * TGAS;
+
+const GAS_BOUNCE_RESOLVE: u64 = 10 * TGAS;
 
 const REG_COST: u128 = 1_250_000_000_000_000_000_000;
 
@@ -156,6 +175,10 @@ fn one_yocto() {
     if attached() != 1 {
         die("Requires attached deposit of exactly 1 yoctoNEAR");
     }
+}
+
+fn gas_left() -> u64 {
+    unsafe { sys::prepaid_gas().saturating_sub(sys::used_gas()) }
 }
 
 
@@ -306,7 +329,8 @@ fn parse_u128(d: &[u8]) -> u128 {
     n
 }
 
-fn check_account(a: &[u8]) {
+fn valid_account(a: &[u8]) -> bool {
+
     let mut sep = true;
     let ok = a.len() >= 2 && a.len() <= 64 && a.iter().all(|&c| {
         let s = matches!(c, b'.' | b'_' | b'-');
@@ -314,7 +338,10 @@ fn check_account(a: &[u8]) {
         sep = s;
         good
     });
-    if !ok || sep {
+    ok && !sep
+}
+fn check_account(a: &[u8]) {
+    if !valid_account(a) {
         die("invalid account id");
     }
 }
@@ -433,10 +460,39 @@ impl Buf {
 
 
 fn bal_key(a: &[u8]) -> Vec<u8> {
+    acct_key(b'b', a)
+}
+
+fn acct_key(prefix: u8, a: &[u8]) -> Vec<u8> {
     let mut k = Vec::with_capacity(a.len() + 1);
-    k.push(b'b');
+    k.push(prefix);
     k.extend_from_slice(a);
     k
+}
+
+
+
+fn pend(a: &[u8]) -> (u128, u8) {
+    sread(&acct_key(b'p', a)).map_or((0, 0), |v| {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&v[..16]);
+        (u128::from_le_bytes(b), v.get(16).copied().unwrap_or(0))
+    })
+}
+fn pending(a: &[u8]) -> u128 {
+    pend(a).0
+}
+
+fn set_pend(a: &[u8], n: u128, out: u8) {
+    let k = acct_key(b'p', a);
+    if n == 0 && out == 0 {
+        sremove(&k);
+    } else {
+        let mut v = [0u8; 17];
+        v[..16].copy_from_slice(&n.to_le_bytes());
+        v[16] = out;
+        swrite(&k, &v);
+    }
 }
 fn balance(a: &[u8]) -> Option<u128> {
     sread(&bal_key(a)).map(|v| {
@@ -517,18 +573,199 @@ fn check_max_wallet(to: &[u8], new_balance: u128) {
         return;
     }
     if let Some(ex) = find(&rules, "exempt") {
-
-        let mut needle = Vec::with_capacity(to.len() + 2);
-        needle.push(b'"');
-        needle.extend_from_slice(to);
-        needle.push(b'"');
-        if ex.windows(needle.len()).any(|w| w == needle.as_slice()) {
+        if listed(ex, to) {
             return;
         }
     }
     let cap = supply() / 10_000 * bps;
     if new_balance > cap {
         die("Launch window: a wallet may not hold more than the max wallet share yet");
+    }
+}
+
+
+fn listed(list: &[u8], a: &[u8]) -> bool {
+    let mut needle = Vec::with_capacity(a.len() + 2);
+    needle.push(b'"');
+    needle.extend_from_slice(a);
+    needle.push(b'"');
+    list.windows(needle.len()).any(|w| w == needle.as_slice())
+}
+
+
+const PQ_KEY: u8 = 2;
+
+const PQ_MSG: &str = "Post-quantum coin: this transaction must be signed with a post-quantum key";
+
+
+fn pq_signed() -> bool {
+    unsafe { sys::signer_account_pk(REG) };
+    reg(REG).first() == Some(&PQ_KEY)
+}
+
+
+
+
+
+
+
+
+
+
+
+fn check_pq(from: &[u8], to: &[u8], payout: Option<u128>) -> bool {
+    let Some(rules) = sread(b"r") else { return false };
+    let [own, pool] = find_all(&rules, ["pq", "pool"]);
+    let Some(own) = own else { return false };
+    if own == b"null" {
+        return false;
+    }
+    let me = current();
+    let from_pool = from == dcl_id(&me);
+    if listed(own, from) || (from_pool && listed(own, to)) || pq_signed() {
+        return false;
+    }
+    if let Some(amount) = payout {
+        if from_pool && bounce_pool(pool, &me).is_some() && amount >= hold_min() && can_stake(hold_bytes(&me, to)) {
+            return true;
+        }
+    }
+    die(PQ_MSG)
+}
+
+
+
+
+
+fn bounce_pool<'a>(pool: Option<&'a [u8]>, me: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let id = str_of(pool)?;
+    let mut parts = id.split(|&c| c == b'|');
+    let (x, y, fee) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || fee.is_empty() || !fee.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let quote = if x == me {
+        y
+    } else if y == me {
+        x
+    } else {
+        return None;
+    };
+    if quote == me || !valid_account(quote) {
+        return None;
+    }
+    Some((id, quote))
+}
+
+
+
+
+
+
+
+const HOLD_MIN_DIV: u128 = 1_000_000;
+
+fn hold_min() -> u128 {
+    (supply() / HOLD_MIN_DIV).max(1)
+}
+
+
+
+
+fn hold_bytes(me: &[u8], to: &[u8]) -> u128 {
+    let mut n = 0;
+    if !shas(&bal_key(me)) {
+        n += 40 + 1 + me.len() as u128 + 16;
+    }
+    if !shas(&acct_key(b'p', to)) {
+        n += 40 + 1 + to.len() as u128 + 17;
+    }
+    n
+}
+
+
+
+
+
+
+const HOLD_RESERVE_BYTES: u128 = 1_500;
+
+
+fn hold_reserve() -> u128 {
+    let Some(rules) = sread(b"r") else { return 0 };
+    let [own, pool] = find_all(&rules, ["pq", "pool"]);
+    if own.is_some_and(|o| o != b"null") && bounce_pool(pool, &current()).is_some() {
+        HOLD_RESERVE_BYTES
+    } else {
+        0
+    }
+}
+
+
+
+
+
+
+
+fn bounce_hold(pool: &[u8], to: &[u8], amount: u128) {
+    let me = current();
+    let fb = balance(pool).unwrap_or_else(|| die("The sender is not registered"));
+    if fb < amount {
+        die("The account doesn't have enough balance");
+    }
+    let vault = balance(&me).unwrap_or(0) + amount;
+    let (p, out) = pend(to);
+    set_balance(pool, fb - amount);
+    set_balance(&me, vault);
+    set_pend(to, p + amount, out);
+    ev_transfer(pool, &me, amount, Some(b"pq bounce: held"));
+}
+
+
+
+
+
+fn bounce_out(a: &[u8]) {
+    let me = current();
+    let rules = sread(b"r").unwrap_or_default();
+    let Some((pool, quote)) = bounce_pool(find(&rules, "pool"), &me) else { die("No pool to sell into") };
+    let (p, out) = pend(a);
+    if p == 0 {
+        die("Nothing pending");
+    }
+    if out == u8::MAX {
+        die("Too many sell-backs out for this account");
+    }
+    let dcl = dcl_id(&me);
+    let vault = balance(&me).unwrap_or(0) - p;
+    let pb = balance(dcl).unwrap_or(0) + p;
+
+    set_pend(a, 0, out + 1);
+    set_balance(&me, vault);
+    set_balance(dcl, pb);
+    ev_transfer(&me, dcl, p, Some(b"pq bounce: sold back"));
+
+
+    let mut a1 = Buf::new();
+    a1.s(r#"{"sender_id":""#)
+        .b(a)
+        .s(r#"","amount":""#)
+        .n(p)
+        .s(r#"","msg":"{\"Swap\":{\"pool_ids\":[\""#)
+        .b(pool)
+        .s(r#"\"],\"output_token\":\""#)
+        .b(quote)
+        .s(r#"\",\"min_output_amount\":\"0\"}}"}"#);
+    let mut a2 = Buf::new();
+    a2.s(r#"{"account_id":""#).b(a).s(r#"","amount":""#).n(p).s("\"}");
+    let zero = 0u128.to_le_bytes();
+    let gas = gas_left().saturating_sub(GAS_RESERVE).saturating_sub(GAS_BOUNCE_RESOLVE);
+    unsafe {
+        let pr = sys::promise_batch_create(dcl.len() as u64, dcl.as_ptr() as u64);
+        let m1 = b"ft_on_transfer";
+        sys::promise_batch_action_function_call(pr, m1.len() as u64, m1.as_ptr() as u64, a1.0.len() as u64, a1.0.as_ptr() as u64, zero.as_ptr() as u64, gas);
+        let m2 = b"pq_bounce_resolve";
+        sys::promise_then(pr, me.len() as u64, me.as_ptr() as u64, m2.len() as u64, m2.as_ptr() as u64, a2.0.len() as u64, a2.0.as_ptr() as u64, zero.as_ptr() as u64, GAS_BOUNCE_RESOLVE);
     }
 }
 
@@ -543,13 +780,20 @@ fn dcl_id(me: &[u8]) -> &'static [u8] {
 
 
 
+fn can_stake(more: u128) -> bool {
+    let bytes = unsafe { sys::storage_usage() } as u128 + more;
+    account_balance() >= bytes * BYTE_COST + AUTO_REG_MARGIN + unbacked()
+}
+
+
+
+
 
 
 
 fn auto_register(to: &[u8]) -> bool {
 
-    let bytes = unsafe { sys::storage_usage() } as u128 + 40 + 1 + to.len() as u128 + 17;
-    if account_balance() < bytes * BYTE_COST + AUTO_REG_MARGIN + unbacked() {
+    if !can_stake(40 + 1 + to.len() as u128 + 17 + hold_reserve()) {
         return false;
     }
     let mut v = [0u8; 17];
@@ -561,7 +805,9 @@ fn auto_register(to: &[u8]) -> bool {
     true
 }
 
-fn internal_transfer(from: &[u8], to: &[u8], amount: u128, memo: Option<&[u8]>) {
+
+
+fn internal_transfer(from: &[u8], to: &[u8], amount: u128, memo: Option<&[u8]>, payout: bool) -> bool {
     check_account(to);
     if from == to {
         die("Sender and receiver should be different");
@@ -573,6 +819,10 @@ fn internal_transfer(from: &[u8], to: &[u8], amount: u128, memo: Option<&[u8]>) 
     }
     if amount == 0 {
         die("The amount should be a positive number");
+    }
+    if check_pq(from, to, payout.then_some(amount)) {
+        bounce_hold(from, to, amount);
+        return true;
     }
     let fb = balance(from).unwrap_or_else(|| die("The sender is not registered"));
     if fb < amount {
@@ -588,6 +838,7 @@ fn internal_transfer(from: &[u8], to: &[u8], amount: u128, memo: Option<&[u8]>) 
     set_balance(from, fb - amount);
     set_balance(to, nb);
     ev_transfer(from, to, amount, memo);
+    false
 }
 
 fn storage_balance_json(registered: bool) -> Vec<u8> {
@@ -613,6 +864,10 @@ pub extern "C" fn new() {
     let [owner, total, meta, rules] = find_all(&inp, ["owner_id", "total_supply", "metadata", "rules"]);
     let owner = str_of(owner).unwrap_or_else(|| die("owner_id"));
     check_account(owner);
+
+    if owner == current().as_slice() {
+        die("owner_id: not the token account");
+    }
     let total = parse_u128(str_of(total).unwrap_or_else(|| die("total_supply")));
     if total == 0 {
         die("total_supply must be > 0");
@@ -639,9 +894,19 @@ pub extern "C" fn new() {
             }
 
 
-            let [until, bps, _] = find_all(rules, ["until_ms", "max_wallet_bps", "exempt"]);
+            let [until, bps, _, pq, pool, bouncer] = find_all(rules, ["until_ms", "max_wallet_bps", "exempt", "pq", "pool", "bouncer"]);
             str_of(until).map(parse_u128);
             bps.map(parse_u128);
+            if pq.is_some_and(|p| p != b"null" && p.first() != Some(&b'[')) {
+                die("rules.pq must be a list");
+            }
+
+            if pool.is_some_and(|p| p != b"null" && p.first() != Some(&b'"')) {
+                die("rules.pool must be a string");
+            }
+            if bouncer.is_some_and(|b| b != b"null" && !(b.len() >= 2 && b[0] == b'"' && valid_account(&b[1..b.len() - 1]))) {
+                die("rules.bouncer must be an account id");
+            }
             swrite(b"r", rules);
         }
     }
@@ -665,7 +930,81 @@ pub extern "C" fn ft_transfer() {
     let amount = parse_u128(str_of(amount).unwrap_or_else(|| die("amount")));
     let memo = str_of(memo);
     check_memo(memo);
-    internal_transfer(&predecessor(), to, amount, memo);
+
+
+
+    if internal_transfer(&predecessor(), to, amount, memo, true) {
+        if gas_left() >= GAS_BOUNCE_MIN {
+            bounce_out(to);
+        } else {
+            let mut o = Buf::new();
+            o.s("pq bounce: ").n(amount).s(" pending for ").b(to).s(" until it is sold back with pq_bounce (not enough gas here)");
+            log(&o.0);
+        }
+    }
+}
+
+
+
+
+#[no_mangle]
+pub extern "C" fn pq_bounce() {
+    let inp = input();
+    let a = find_str(&inp, "account_id").unwrap_or_else(|| die("account_id"));
+    if pending(a) == 0 {
+        die("Nothing pending");
+    }
+    let who = predecessor();
+    if who.as_slice() != a && !is_bouncer(&who) {
+        die("pq_bounce: only the account itself or the launchpad's bouncer");
+    }
+    if gas_left() < GAS_BOUNCE_MIN {
+        die("attach more gas");
+    }
+    bounce_out(a);
+}
+
+
+fn is_bouncer(who: &[u8]) -> bool {
+    let Some(rules) = sread(b"r") else { return false };
+    str_of(find(&rules, "bouncer")) == Some(who)
+}
+
+
+
+
+#[no_mangle]
+pub extern "C" fn pq_bounce_resolve() {
+    let me = current();
+    if predecessor() != me {
+        die("Method pq_bounce_resolve is private");
+    }
+    let inp = input();
+    let [a, amount] = find_all(&inp, ["account_id", "amount"]);
+    let a = str_of(a).unwrap_or_else(|| die("account_id"));
+    let amount = parse_u128(str_of(amount).unwrap_or_else(|| die("amount")));
+    let unused = unused_of_receiver().map_or(amount, |n| n.min(amount));
+    let dcl = dcl_id(&me);
+    let pb = balance(dcl).unwrap_or(0);
+    let back = unused.min(pb);
+
+    let (p, out) = pend(a);
+    set_pend(a, p.saturating_add(back), out.saturating_sub(1));
+    if back > 0 {
+        set_balance(dcl, pb - back);
+        set_balance(&me, balance(&me).unwrap_or(0).saturating_add(back));
+        ev_transfer(dcl, &me, back, Some(b"pq bounce: returned"));
+    }
+}
+
+
+#[no_mangle]
+pub extern "C" fn pq_pending() {
+    let inp = input();
+    let a = find_str(&inp, "account_id").unwrap_or_else(|| die("account_id"));
+    let mut o = Buf::new();
+    o.qn(pending(a));
+    ret(&o.0);
 }
 
 #[no_mangle]
@@ -680,7 +1019,7 @@ pub extern "C" fn ft_transfer_call() {
     check_memo(memo);
     check_json_str(msg);
     let from = predecessor();
-    internal_transfer(&from, to, amount, memo);
+    internal_transfer(&from, to, amount, memo, false);
 
     let used = unsafe { sys::used_gas() };
     let prepaid = unsafe { sys::prepaid_gas() };
@@ -870,6 +1209,7 @@ pub extern "C" fn storage_unregister() {
                 if !force {
                     die("Can't unregister the account with the positive balance without force");
                 }
+                check_pq(&who, &who, None);
                 set_supply(supply() - b);
                 ev_supply("ft_burn", &who, b, "unregister");
             }
@@ -896,6 +1236,7 @@ pub extern "C" fn burn() {
     if amount == 0 || amount > b {
         die("bad amount");
     }
+    check_pq(&who, &who, None);
     set_balance(&who, b - amount);
     set_supply(supply() - amount);
     ev_supply("ft_burn", &who, amount, "");
