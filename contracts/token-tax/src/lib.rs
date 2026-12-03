@@ -668,7 +668,15 @@ const PQ_KEY: u8 = 2;
 const PQ_MSG: &str = "Post-quantum coin: this transaction must be signed with a post-quantum key";
 
 
-fn pq_signed() -> bool {
+
+
+
+fn pq_signed_by(who: &[u8]) -> bool {
+    unsafe { sys::signer_account_id(REG) };
+    let signer = reg(REG);
+    if signer.as_slice() != who {
+        return false;
+    }
     unsafe { sys::signer_account_pk(REG) };
     reg(REG).first() == Some(&PQ_KEY)
 }
@@ -693,7 +701,9 @@ fn check_pq(from: &[u8], to: &[u8], payout: Option<u128>) -> bool {
     }
     let me = current();
     let from_pool = from == dcl_id(&me);
-    if listed(own, from) || (from_pool && listed(own, to)) || pq_signed() {
+
+    let who = if from_pool { to } else { from };
+    if listed(own, from) || (from_pool && listed(own, to)) || pq_signed_by(who) {
         return false;
     }
     if let Some(amount) = payout {
